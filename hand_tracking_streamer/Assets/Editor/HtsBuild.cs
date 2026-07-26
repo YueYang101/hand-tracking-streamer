@@ -25,6 +25,7 @@ using System.IO;
 using System.Linq;
 using Meta.XR;
 using UnityEditor;
+using UnityEditor.Build;              // NamedBuildTarget
 using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
 using UnityEngine;
