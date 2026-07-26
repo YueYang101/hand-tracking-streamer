@@ -5,52 +5,55 @@
 // (MRUK v81+); everything else has a working default.
 //
 // Wire format: docs/quest-app-protocol.md §2. The 92-byte header written by
-// BuildHeader() is mirrored, byte for byte, by
+// BuildFrame() is mirrored byte for byte by
 // quest/passthrough_stream.py::decode_header — there is no runtime negotiation,
 // so the two change together or not at all.
 //
 // ---------------------------------------------------------------------------
-// Why the frame carries three timestamps
+// Written against the real MRUK 81 source, not the docs
+// ---------------------------------------------------------------------------
+// The first version of this file was written from Meta's published
+// documentation without a compiler, and three of its assumptions were wrong.
+// Reading Core/Scripts/PassthroughCameraAccess.cs in the resolved package
+// corrected all three, and in every case the real API is *better*:
+//
+//   * the namespace is `Meta.XR`, not `Meta.XR.MRUtilityKit`;
+//   * `Timestamp` is a `DateTime` on the **Unix epoch**, not a raw long. That
+//     removes the need for a JNI call to android.os.SystemClock entirely —
+//     DateTime.UtcNow is already on the same epoch, so the two clock reads
+//     §2.3 needs are both plain managed calls;
+//   * `GetTexture()` returns the component's internal `Texture2D` with
+//     `Apply()` already called, so it can be handed straight to EncodeToJPG.
+//     No GPU readback, no ReadPixels, no scratch texture — the entire
+//     expensive path the first version worried about does not exist.
+//
+// One more thing the source gave away that the docs did not: `GetCameraPose()`
+// resolves the head pose *at the capture timestamp*
+// (`OVRPlugin.GetNodePoseStateAtTime`) and then applies `Intrinsics.LensOffset`.
+// It is not "the pose now". That is exactly the semantics this protocol wants,
+// so the pose in each frame header is already time-correct.
+//
+// ---------------------------------------------------------------------------
+// Why the frame still carries three timestamps
 // ---------------------------------------------------------------------------
 // The recorder has to put video and hand pose on ONE timeline. The telemetry
-// lines are stamped with System.Diagnostics.Stopwatch; PassthroughCameraAccess
-// stamps frames with the Android camera clock. Those are different clocks with
-// different epochs, so the PC cannot relate them by looking at either alone.
-//
-// Sampling BOTH clocks at the same instant (SampleClocks below) lets the PC
-// compute the capture instant in the Stopwatch domain exactly:
+// lines are stamped with System.Diagnostics.Stopwatch (arbitrary epoch);
+// PassthroughCameraAccess stamps frames on the Unix epoch. Sampling both at the
+// same instant lets the PC express the capture instant in the Stopwatch domain:
 //
 //     device_ts = send_ns - (host_cam_ns - capture_ns)
 //
-// Without this the video is offset from the pose by the passthrough pipeline's
-// latency — tens of milliseconds, and variable — which is several frames of
+// Without it the video is offset from the pose by the passthrough pipeline's
+// latency — Meta documents 20–40 ms, and it varies — which is several frames of
 // hand motion and cannot be removed afterwards.
-//
-// ---------------------------------------------------------------------------
-// Why capture is throttled and encoding is off the main thread
-// ---------------------------------------------------------------------------
-// Readback (GetPixels32) and EncodeToJPG are both main-thread costs on a
-// standalone headset, competing with the render thread and with Meta's own hand
-// tracking. Two mitigations, in order of importance:
-//
-//   1. Rate. captureHz defaults to 10, not 30. The band does not move on the
-//      arm, so what a tag stream needs is enough independent looks across a
-//      session, not temporal resolution. Halving the rate halves both the CPU
-//      cost and the USB bandwidth competing with the pose stream.
-//   2. The socket write happens on a worker thread behind a bounded queue, so a
-//      slow link stalls the queue and drops frames instead of stalling Update().
-//      Dropping is correct here: a dropped frame is a gap the PC can see in the
-//      sequence numbers, whereas a stalled Update() is dropped HAND POSE, which
-//      is the stream we are protecting.
 
 using System;
-using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
-using Meta.XR.MRUtilityKit;
+using Meta.XR;
 using UnityEngine;
 using UnityEngine.Android;
 
@@ -80,9 +83,15 @@ public class PassthroughStreamer : MonoBehaviour
     private const ushort FlagIntrinsicsValid = 1 << 0;
     private static readonly byte[] Magic = { (byte)'H', (byte)'T', (byte)'S', (byte)'V' };
 
+    // Horizon OS v74+. HEADSET_CAMERA rather than android.permission.CAMERA:
+    // the latter would also grant the avatar camera, which this never uses.
     private const string CameraPermission = "horizonos.permission.HEADSET_CAMERA";
 
     private static readonly double TicksToNs = 1_000_000_000.0 / Stopwatch.Frequency;
+
+    //: One DateTime tick is 100 ns. Used to put Timestamp and UtcNow — both on
+    //: the Unix epoch — into the nanoseconds the wire format carries.
+    private const long NsPerTick = 100L;
 
     private TcpClient _tcp;
     private NetworkStream _stream;
@@ -90,36 +99,25 @@ public class PassthroughStreamer : MonoBehaviour
     private readonly BlockingCollection<byte[]> _outbox =
         new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>());
 
-    private Texture2D _readback;
-    private AndroidJavaClass _systemClock;
     private uint _seq;
     private float _timer;
     private volatile bool _running;
-    private bool _permissionAsked;
+    private bool _permissionRequested;
 
     // Diagnostics surfaced on the in-headset HUD, because a video channel that
     // silently sends nothing is the most likely failure and the least visible.
     public int FramesSent { get; private set; }
     public int FramesDropped { get; private set; }
+    public int FramesSkippedStale { get; private set; }
     public string LastError { get; private set; } = "";
 
-    /// <summary>Whether AppManager's Camera toggle is on AND we are streaming.</summary>
+    /// <summary>AppManager's Camera toggle is on AND the app is streaming.</summary>
     private bool ShouldRun =>
         AppManager.Instance != null &&
         AppManager.Instance.isStreaming &&
         AppManager.Instance.StreamPassthrough;
 
-    private void Start()
-    {
-        // Cached: this is a JNI class lookup, and SampleClocks runs per frame.
-        _systemClock = new AndroidJavaClass("android.os.SystemClock");
-    }
-
-    private void OnDestroy()
-    {
-        StopStreaming();
-        _systemClock?.Dispose();
-    }
+    private void OnDestroy() => StopStreaming();
 
     private void Update()
     {
@@ -129,29 +127,20 @@ public class PassthroughStreamer : MonoBehaviour
             return;
         }
 
-        if (!_permissionAsked)
+        if (m_cameraAccess == null)
         {
-            _permissionAsked = true;
-            // Quest 3 / 3S only, Horizon OS v74+. Without this the camera never
-            // starts and every frame below is skipped — silently, which is why
-            // LastError is surfaced to the HUD.
-            if (!Permission.HasUserAuthorizedPermission(CameraPermission))
-            {
-                Permission.RequestUserPermission(CameraPermission);
-                LastError = "waiting for headset-camera permission";
-                return;
-            }
+            LastError = "PassthroughCameraAccess is not wired up in the scene";
+            return;
         }
 
         if (!Permission.HasUserAuthorizedPermission(CameraPermission))
         {
-            LastError = "headset-camera permission denied";
-            return;
-        }
-
-        if (m_cameraAccess == null)
-        {
-            LastError = "PassthroughCameraAccess is not wired up in the scene";
+            if (!_permissionRequested)
+            {
+                _permissionRequested = true;
+                Permission.RequestUserPermission(CameraPermission);
+            }
+            LastError = "waiting for headset-camera permission";
             return;
         }
 
@@ -162,6 +151,15 @@ public class PassthroughStreamer : MonoBehaviour
         if (_timer < 1f / Mathf.Max(1f, m_captureHz)) return;
         _timer = 0f;
 
+        // Encoding the same camera frame twice would put two rows in raw.rrd
+        // with different device_ts for one exposure — a duplicate that looks
+        // like real data. The component tells us; ask it.
+        if (!m_cameraAccess.IsUpdatedThisFrame)
+        {
+            FramesSkippedStale++;
+            return;
+        }
+
         CaptureAndQueue();
     }
 
@@ -170,21 +168,30 @@ public class PassthroughStreamer : MonoBehaviour
     // -----------------------------------------------------------------------
     private void CaptureAndQueue()
     {
-        var texture = m_cameraAccess.GetTexture();
-        if (texture == null) return;
+        // GetTexture() hands back the component's own Texture2D, already
+        // Apply()-ed, so this encodes directly off it. No readback, no blit,
+        // no scratch texture.
+        if (!(m_cameraAccess.GetTexture() is Texture2D texture))
+        {
+            LastError = "camera texture unavailable";
+            return;
+        }
 
-        // IMPORTANT: the pose must be read as close as possible to the frame
-        // that is being encoded. GetCameraPose() returns the pose for the
-        // current timestamp, so reading it later — after the JPEG encode, say —
-        // would attach a pose taken tens of milliseconds after the pixels.
+        // Read the two clocks as close together as possible, and read them
+        // BEFORE the encode: the encode takes milliseconds and would otherwise
+        // be charged to the pipeline latency.
+        var captureNs = ToUnixNs(m_cameraAccess.Timestamp);
+        var hostCamNs = ToUnixNs(DateTime.UtcNow);
+        var sendNs = (ulong)(Stopwatch.GetTimestamp() * TicksToNs);
+
+        // Already resolved at the capture timestamp by MRUK — this is not the
+        // pose "now", which is what makes the frame self-describing.
         var pose = m_cameraAccess.GetCameraPose();
-        var captureNs = (ulong)m_cameraAccess.Timestamp;
-        SampleClocks(out var hostCamNs, out var sendNs);
 
         byte[] jpeg;
         try
         {
-            jpeg = EncodeJpeg(texture);
+            jpeg = texture.EncodeToJPG(m_quality);
         }
         catch (Exception ex)
         {
@@ -193,13 +200,14 @@ public class PassthroughStreamer : MonoBehaviour
         }
         if (jpeg == null || jpeg.Length == 0) return;
 
-        var intrinsics = TryGetIntrinsics(out var ok);
-        var frame = BuildFrame(_seq++, captureNs, hostCamNs, sendNs, pose, intrinsics, ok, jpeg);
+        var intrinsics = TryGetIntrinsics(out var intrinsicsValid);
+        var frame = BuildFrame(_seq++, captureNs, hostCamNs, sendNs,
+                               pose, intrinsics, intrinsicsValid, jpeg);
 
         // Bounded by hand: BlockingCollection's own bound would BLOCK Update(),
-        // which is the one thing that must not happen. Dropping the newest
-        // frame keeps the queue's contents contiguous and the drop visible to
-        // the PC as a sequence gap.
+        // which is the one thing that must not happen — a stalled Update() is
+        // dropped HAND POSE, and that is the stream being protected. A dropped
+        // video frame is visible to the PC as a gap in the sequence numbers.
         if (_outbox.Count >= m_queueDepth)
         {
             FramesDropped++;
@@ -208,62 +216,17 @@ public class PassthroughStreamer : MonoBehaviour
         _outbox.Add(frame);
     }
 
-    private byte[] EncodeJpeg(Texture texture)
+    /// <summary>A Unix-epoch DateTime to nanoseconds since that epoch.</summary>
+    /// <remarks>
+    /// Both <c>PassthroughCameraAccess.Timestamp</c> and <c>DateTime.UtcNow</c>
+    /// are on the Unix epoch, so their difference is the pipeline latency and
+    /// needs no JNI, no monotonic clock, and no assumption about which Android
+    /// clock the camera uses.
+    /// </remarks>
+    private static ulong ToUnixNs(DateTime t)
     {
-        var w = texture.width;
-        var h = texture.height;
-        if (_readback == null || _readback.width != w || _readback.height != h)
-        {
-            if (_readback != null) Destroy(_readback);
-            _readback = new Texture2D(w, h, TextureFormat.RGB24, false);
-        }
-
-        if (texture is WebCamTexture webcam)
-        {
-            // WebCamTexture pixels are already CPU-side; no GPU readback stall.
-            _readback.SetPixels32(webcam.GetPixels32());
-        }
-        else if (texture is Texture2D tex2d)
-        {
-            _readback.SetPixels32(tex2d.GetPixels32());
-        }
-        else
-        {
-            // A GPU-only texture: bounce through a RenderTexture. This is the
-            // expensive path (a full pipeline stall) — if the profiler shows it,
-            // the fix is to lower m_captureHz, not to raise it.
-            var rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
-            Graphics.Blit(texture, rt);
-            var prev = RenderTexture.active;
-            RenderTexture.active = rt;
-            _readback.ReadPixels(new Rect(0, 0, w, h), 0, 0);
-            RenderTexture.active = prev;
-            RenderTexture.ReleaseTemporary(rt);
-        }
-
-        _readback.Apply(false);
-        return _readback.EncodeToJPG(m_quality);
-    }
-
-    /// <summary>
-    /// Read the camera clock and the telemetry clock at the same instant.
-    /// This pair is what lets the PC express a capture time in the pose
-    /// stream's clock; see the header comment.
-    /// </summary>
-    private void SampleClocks(out ulong hostCamNs, out ulong sendNs)
-    {
-        long realtime = 0;
-        try
-        {
-            realtime = _systemClock.CallStatic<long>("elapsedRealtimeNanos");
-        }
-        catch
-        {
-            // Not fatal. The PC sanity-checks the derived latency and falls back
-            // to send_ns when it is absurd, which is what a zero here produces.
-        }
-        hostCamNs = (ulong)realtime;
-        sendNs = (ulong)(Stopwatch.GetTimestamp() * TicksToNs);
+        var ticks = (t - DateTime.UnixEpoch).Ticks;
+        return ticks <= 0 ? 0UL : (ulong)ticks * NsPerTick;
     }
 
     private float[] TryGetIntrinsics(out bool valid)
@@ -279,10 +242,10 @@ public class PassthroughStreamer : MonoBehaviour
                 intr.PrincipalPoint.x, intr.PrincipalPoint.y,
                 (float)res.x, (float)res.y,
             };
-            // Zeros mean "not published yet", which happens for a frame or two
-            // after start and after a resolution change. Sending them with the
-            // valid flag set would describe a camera with no focal length.
-            valid = values[0] > 1f && values[1] > 1f;
+            // Zeros mean "not published yet" — true for a frame or two after
+            // start and after a resolution change. Sending them with the valid
+            // flag set would describe a camera with no focal length.
+            valid = values[0] > 1f && values[1] > 1f && res.x > 0 && res.y > 0;
             return values;
         }
         catch
@@ -313,8 +276,8 @@ public class PassthroughStreamer : MonoBehaviour
             w.Write(sendNs);                                   // 28  8
 
             // Unity left-handed, deliberately unconverted: the wrist and head
-            // poses go out in the same convention, and the PC converts all
-            // three with one function. Converting here would mirror the camera
+            // poses go out in the same convention and the PC converts all three
+            // with one function. Converting here would mirror the camera
             // against the hand it is meant to be measured with.
             w.Write(pose.position.x);                          // 36 28
             w.Write(pose.position.y);
@@ -349,9 +312,9 @@ public class PassthroughStreamer : MonoBehaviour
         {
             LastError = $"video connect to {ip}:{m_port} failed: {ex.Message}";
             CloseSocket();
-            // Not a fatal error for the app: telemetry keeps streaming without
-            // video. The recorder reports the camera as "not sending", which is
-            // a state an operator can act on, rather than ending the session.
+            // Not fatal for the app: telemetry keeps streaming without video,
+            // and the recorder reports the camera as "not sending" — a state an
+            // operator can act on, rather than an ended session.
             return false;
         }
 
@@ -408,23 +371,17 @@ public class PassthroughStreamer : MonoBehaviour
         if (quality > 0) m_quality = Mathf.Clamp(quality, 40, 100);
         if (width > 0 && height > 0 && m_cameraAccess != null)
         {
-            StartCoroutine(ApplyResolution(width, height));
+            // A resolution change restarts the camera, so the intrinsics go
+            // stale for a frame or two — TryGetIntrinsics clears the valid flag
+            // until they come back and the PC keeps the last good set.
+            m_cameraAccess.RequestedResolution = new Vector2Int(width, height);
         }
-    }
-
-    private IEnumerator ApplyResolution(int width, int height)
-    {
-        // A resolution change restarts the camera, so the intrinsics go stale
-        // for a frame or two — TryGetIntrinsics clears the valid flag until
-        // they come back, and the PC keeps the last good set.
-        m_cameraAccess.RequestedResolution = new Vector2Int(width, height);
-        yield return null;
     }
 
     public string StatusLine()
     {
         return $"video {(ShouldRun ? "on" : "off")} sent={FramesSent} " +
-               $"dropped={FramesDropped} q={_outbox.Count}" +
+               $"dropped={FramesDropped} stale={FramesSkippedStale} q={_outbox.Count}" +
                (string.IsNullOrEmpty(LastError) ? "" : $"\n{LastError}");
     }
 }
