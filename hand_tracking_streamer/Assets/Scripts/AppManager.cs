@@ -38,7 +38,23 @@ public class AppManager : MonoBehaviour
 
     [Tooltip("Stream passthrough camera frames on port 8001 (Quest 3/3S only).")]
     public Toggle passthroughToggle;
-    public bool StreamPassthrough => passthroughToggle != null && passthroughToggle.isOn;
+
+    [Tooltip("Used when no Camera toggle is wired into the menu. The PC can " +
+             "still turn the camera on and off over the control channel.")]
+    public bool passthroughDefault = true;
+
+    /// <summary>Whether to stream passthrough frames.</summary>
+    /// <remarks>
+    /// Falls back to <see cref="passthroughDefault"/> when no toggle is
+    /// assigned, rather than to <c>false</c>. Deliberate: adding the Camera
+    /// toggle to the menu is the one part of the scene setup that cannot be
+    /// scripted, and defaulting to "off" would mean the camera silently never
+    /// starts on a build where someone skipped that step — which looks
+    /// identical to a broken camera. The PC control channel can still toggle
+    /// it either way (`!cmd video on|off`).
+    /// </remarks>
+    public bool StreamPassthrough =>
+        passthroughToggle != null ? passthroughToggle.isOn : passthroughDefault;
 
     [Header("Interaction Settings")]
     public GameObject[] rayInteractors;
@@ -183,7 +199,10 @@ public class AppManager : MonoBehaviour
     // in-VR menu shows the truth.
     public void SetPassthrough(bool on)
     {
+        // Works with or without the menu toggle — see StreamPassthrough.
+        passthroughDefault = on;
         if (passthroughToggle != null) passthroughToggle.isOn = on;
+        else PlayerPrefs.SetInt("SavedPassthrough", on ? 1 : 0);
     }
 
     public void SetHeadPose(bool on)
