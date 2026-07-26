@@ -10,28 +10,40 @@
 // so the two change together or not at all.
 //
 // ---------------------------------------------------------------------------
-// Written against the real MRUK 81 source, not the docs
+// The texture is a RenderTexture on device — this file's first version was not
 // ---------------------------------------------------------------------------
-// The first version of this file was written from Meta's published
-// documentation without a compiler, and three of its assumptions were wrong.
-// Reading Core/Scripts/PassthroughCameraAccess.cs in the resolved package
-// corrected all three, and in every case the real API is *better*:
+// Session 20260726_201405 recorded 1803 hand-pose frames and ZERO video frames
+// while the camera was demonstrably open on the headset the whole time. The
+// cause was one line here:
 //
-//   * the namespace is `Meta.XR`, not `Meta.XR.MRUtilityKit`;
-//   * `Timestamp` is a `DateTime` on the **Unix epoch**, not a raw long. That
-//     removes the need for a JNI call to android.os.SystemClock entirely —
-//     DateTime.UtcNow is already on the same epoch, so the two clock reads
-//     §2.3 needs are both plain managed calls;
-//   * `GetTexture()` returns the component's internal `Texture2D` with
-//     `Apply()` already called, so it can be handed straight to EncodeToJPG.
-//     No GPU readback, no ReadPixels, no scratch texture — the entire
-//     expensive path the first version worried about does not exist.
+//     if (!(m_cameraAccess.GetTexture() is Texture2D texture)) return;
 //
-// One more thing the source gave away that the docs did not: `GetCameraPose()`
-// resolves the head pose *at the capture timestamp*
-// (`OVRPlugin.GetNodePoseStateAtTime`) and then applies `Intrinsics.LensOffset`.
-// It is not "the pose now". That is exactly the semantics this protocol wants,
-// so the pose in each frame header is already time-correct.
+// PassthroughCameraAccess.Play() allocates a plain Texture2D **only inside
+// `#if UNITY_EDITOR`**. On a headset it allocates a RenderTexture and hands its
+// native pointer to the capture plugin. So `GetTexture()` returns a
+// RenderTexture on every build that can actually run — the editor branch is
+// unreachable in practice, since PCA is not supported in XR Simulator at all.
+// The pattern-match failed every frame, and because this class had no logging,
+// it failed in complete silence.
+//
+// Two lessons are baked into the code below: the GPU texture needs a readback
+// before it can be encoded, and a channel that can go quiet must say so.
+//
+// ---------------------------------------------------------------------------
+// Intrinsics are in SENSOR pixels, not image pixels
+// ---------------------------------------------------------------------------
+// `Intrinsics.FocalLength` / `.PrincipalPoint` describe the full sensor
+// (1280x1280 on Quest 3), while the delivered image is a centred crop-and-scale
+// of it — see PassthroughCameraAccess.CalcSensorCropRegion, whose arithmetic
+// ToImageSpaceIntrinsics() below mirrors exactly.
+//
+// Shipping the raw pair next to the image's own width/height describes a camera
+// that does not exist. Measured on this headset (adb shell dumpsys media.camera,
+// android.lens.intrinsicCalibration): fx = fy = 868.165, cx = 640.068,
+// cy = 639.489, sensor 1280x1280. Requesting 1280x960 crops 160 rows off the
+// top and bottom, so the true image-space cy is 479.5 — the uncorrected value
+// puts the optical centre 160 px into the lower third of the frame, which biases
+// every tag pose the PC solves.
 //
 // ---------------------------------------------------------------------------
 // Why the frame still carries three timestamps
@@ -46,6 +58,13 @@
 // Without it the video is offset from the pose by the passthrough pipeline's
 // latency — Meta documents 20–40 ms, and it varies — which is several frames of
 // hand motion and cannot be removed afterwards.
+//
+// NOTE on `send_ns`: it is sampled at the same instant as `host_cam_ns`, NOT
+// when the bytes actually leave. That is what the formula above requires — the
+// two clocks must be read together for their difference to mean anything. With
+// the asynchronous readback below, the real transmission happens a frame or two
+// later; that delay is irrelevant, because every field in the header describes
+// the capture instant and nothing downstream reads `send_ns` on its own.
 
 using System;
 using System.Collections.Concurrent;
@@ -56,6 +75,7 @@ using System.Threading;
 using Meta.XR;
 using UnityEngine;
 using UnityEngine.Android;
+using UnityEngine.Rendering;
 
 public class PassthroughStreamer : MonoBehaviour
 {
@@ -77,6 +97,13 @@ public class PassthroughStreamer : MonoBehaviour
     [Tooltip("Frames buffered for the sender thread before new ones are dropped.")]
     [SerializeField] private int m_queueDepth = 4;
 
+    [Tooltip("Reverse the row order before encoding. Insurance: the readback " +
+             "convention cannot be tested in the editor because PCA does not " +
+             "run there. A mirrored tag does not decode, so a wrong guess is " +
+             "loud rather than subtle — and '!cmd video flip=1' fixes it " +
+             "without a rebuild.")]
+    [SerializeField] private bool m_flipVertical;
+
     // --- protocol constants (docs/quest-app-protocol.md §2.1) ---------------
     private const int HeaderSize = 92;
     private const ushort ProtocolVersion = 1;
@@ -93,16 +120,25 @@ public class PassthroughStreamer : MonoBehaviour
     //: the Unix epoch — into the nanoseconds the wire format carries.
     private const long NsPerTick = 100L;
 
+    //: At most this many GPU readbacks in flight. Two keeps the pipeline busy
+    //: without letting a slow frame queue up a backlog of stale images.
+    private const int MaxPendingReadbacks = 2;
+
     private TcpClient _tcp;
     private NetworkStream _stream;
     private Thread _sender;
     private readonly BlockingCollection<byte[]> _outbox =
         new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>());
 
+    private Texture2D _scratch;      // CPU-side staging for the encode
+    private byte[] _rowBuffer;       // one row, for the optional vertical flip
+    private int _pending;            // readbacks in flight
     private uint _seq;
     private float _timer;
     private volatile bool _running;
     private bool _permissionRequested;
+    private float _nextStatsLog;
+    private bool _loggedFirstFrame;
 
     // Diagnostics surfaced on the in-headset HUD, because a video channel that
     // silently sends nothing is the most likely failure and the least visible.
@@ -110,6 +146,31 @@ public class PassthroughStreamer : MonoBehaviour
     public int FramesDropped { get; private set; }
     public int FramesSkippedStale { get; private set; }
     public string LastError { get; private set; } = "";
+
+    /// <summary>Everything the header needs, sampled when the readback starts.</summary>
+    /// <remarks>
+    /// The readback completes a frame or two after the request. Carrying these
+    /// along means the header still describes the instant the shutter opened,
+    /// not the instant the pixels reached the CPU.
+    /// </remarks>
+    private readonly struct FrameStamp
+    {
+        public readonly uint Seq;
+        public readonly ulong CaptureNs, HostCamNs, SendNs;
+        public readonly Pose Pose;
+        public readonly float[] Intrinsics;
+        public readonly bool IntrinsicsValid;
+        public readonly int Width, Height;
+
+        public FrameStamp(uint seq, ulong captureNs, ulong hostCamNs, ulong sendNs,
+                          Pose pose, float[] intrinsics, bool intrinsicsValid,
+                          int width, int height)
+        {
+            Seq = seq; CaptureNs = captureNs; HostCamNs = hostCamNs; SendNs = sendNs;
+            Pose = pose; Intrinsics = intrinsics; IntrinsicsValid = intrinsicsValid;
+            Width = width; Height = height;
+        }
+    }
 
     /// <summary>AppManager's Camera toggle is on AND the app is streaming.</summary>
     private bool ShouldRun =>
@@ -129,7 +190,7 @@ public class PassthroughStreamer : MonoBehaviour
 
         if (m_cameraAccess == null)
         {
-            LastError = "PassthroughCameraAccess is not wired up in the scene";
+            Fail("PassthroughCameraAccess is not wired up in the scene");
             return;
         }
 
@@ -138,27 +199,35 @@ public class PassthroughStreamer : MonoBehaviour
             if (!_permissionRequested)
             {
                 _permissionRequested = true;
+                UnityEngine.Debug.Log("[PTS] requesting " + CameraPermission);
                 Permission.RequestUserPermission(CameraPermission);
             }
-            LastError = "waiting for headset-camera permission";
+            Fail("waiting for headset-camera permission");
             return;
         }
 
         if (!_running && !StartStreaming()) return;
+        LogStatsPeriodically();
         if (!m_cameraAccess.IsPlaying) return;
 
         _timer += Time.deltaTime;
         if (_timer < 1f / Mathf.Max(1f, m_captureHz)) return;
-        _timer = 0f;
 
         // Encoding the same camera frame twice would put two rows in raw.rrd
         // with different device_ts for one exposure — a duplicate that looks
         // like real data. The component tells us; ask it.
+        //
+        // The staleness test comes BEFORE the timer is cleared, deliberately.
+        // The camera runs at 60 Hz and the app renders at 72–90, so roughly a
+        // third of frames carry no new exposure; clearing the timer first would
+        // charge each of those a full capture period and silently deliver about
+        // two thirds of the requested rate.
         if (!m_cameraAccess.IsUpdatedThisFrame)
         {
             FramesSkippedStale++;
             return;
         }
+        _timer = 0f;
 
         CaptureAndQueue();
     }
@@ -168,18 +237,22 @@ public class PassthroughStreamer : MonoBehaviour
     // -----------------------------------------------------------------------
     private void CaptureAndQueue()
     {
-        // GetTexture() hands back the component's own Texture2D, already
-        // Apply()-ed, so this encodes directly off it. No readback, no blit,
-        // no scratch texture.
-        if (!(m_cameraAccess.GetTexture() is Texture2D texture))
+        var texture = m_cameraAccess.GetTexture();
+        if (texture == null)
         {
-            LastError = "camera texture unavailable";
+            Fail("camera texture unavailable");
+            return;
+        }
+
+        if (_pending >= MaxPendingReadbacks)
+        {
+            FramesDropped++;
             return;
         }
 
         // Read the two clocks as close together as possible, and read them
-        // BEFORE the encode: the encode takes milliseconds and would otherwise
-        // be charged to the pipeline latency.
+        // BEFORE the readback: everything after this point costs milliseconds
+        // that would otherwise be charged to the pipeline latency.
         var captureNs = ToUnixNs(m_cameraAccess.Timestamp);
         var hostCamNs = ToUnixNs(DateTime.UtcNow);
         var sendNs = (ulong)(Stopwatch.GetTimestamp() * TicksToNs);
@@ -188,32 +261,149 @@ public class PassthroughStreamer : MonoBehaviour
         // pose "now", which is what makes the frame self-describing.
         var pose = m_cameraAccess.GetCameraPose();
 
-        byte[] jpeg;
+        var res = m_cameraAccess.CurrentResolution;
+        if (res.x <= 0 || res.y <= 0)
+        {
+            Fail("camera resolution is not published yet");
+            return;
+        }
+
+        var intrinsics = ToImageSpaceIntrinsics(out var intrinsicsValid);
+        var stamp = new FrameStamp(_seq++, captureNs, hostCamNs, sendNs,
+                                   pose, intrinsics, intrinsicsValid, res.x, res.y);
+
+        // The texture lives in GPU memory; EncodeToJPG needs it in CPU memory.
+        // AsyncGPUReadback does that without blocking the render thread, which
+        // matters more here than anywhere else in the app: a stall in Update()
+        // is dropped HAND POSE, and that is the stream being protected.
+        if (SystemInfo.supportsAsyncGPUReadback)
+        {
+            _pending++;
+            AsyncGPUReadback.Request(texture, 0, TextureFormat.RGBA32,
+                                     req => OnReadback(req, stamp));
+            return;
+        }
+
+        // Fallback for a device without async readback: synchronous ReadPixels.
+        // It stalls, so it is the second choice, but a stalled 10 Hz capture
+        // still beats no video at all.
+        var rt = texture as RenderTexture;
+        if (rt == null)
+        {
+            Fail("texture is neither async-readable nor a RenderTexture");
+            return;
+        }
+        EnsureScratch(res.x, res.y);
+        var prev = RenderTexture.active;
         try
         {
-            jpeg = texture.EncodeToJPG(m_quality);
+            RenderTexture.active = rt;
+            _scratch.ReadPixels(new Rect(0, 0, res.x, res.y), 0, 0, false);
+            _scratch.Apply(false);
+        }
+        finally
+        {
+            RenderTexture.active = prev;
+        }
+        if (m_flipVertical) FlipScratchRows();
+        EncodeAndQueue(stamp);
+    }
+
+    private void OnReadback(AsyncGPUReadbackRequest req, FrameStamp stamp)
+    {
+        _pending = Mathf.Max(0, _pending - 1);
+        if (!_running) return;               // stopped while this was in flight
+        if (req.hasError)
+        {
+            Fail("GPU readback failed");
+            return;
+        }
+
+        try
+        {
+            EnsureScratch(stamp.Width, stamp.Height);
+            // Both AsyncGPUReadback and Texture2D raw data are laid out from
+            // the bottom-left, so this round-trip preserves orientation and
+            // EncodeToJPG produces an upright image.
+            _scratch.LoadRawTextureData(req.GetData<byte>());
+            _scratch.Apply(false);
+            if (m_flipVertical) FlipScratchRows();
         }
         catch (Exception ex)
         {
-            LastError = "encode failed: " + ex.Message;
+            Fail("readback copy failed: " + ex.Message);
             return;
         }
-        if (jpeg == null || jpeg.Length == 0) return;
 
-        var intrinsics = TryGetIntrinsics(out var intrinsicsValid);
-        var frame = BuildFrame(_seq++, captureNs, hostCamNs, sendNs,
-                               pose, intrinsics, intrinsicsValid, jpeg);
+        EncodeAndQueue(stamp);
+    }
 
-        // Bounded by hand: BlockingCollection's own bound would BLOCK Update(),
-        // which is the one thing that must not happen — a stalled Update() is
-        // dropped HAND POSE, and that is the stream being protected. A dropped
-        // video frame is visible to the PC as a gap in the sequence numbers.
+    private void EncodeAndQueue(FrameStamp stamp)
+    {
+        byte[] jpeg;
+        try
+        {
+            jpeg = _scratch.EncodeToJPG(m_quality);
+        }
+        catch (Exception ex)
+        {
+            Fail("encode failed: " + ex.Message);
+            return;
+        }
+        if (jpeg == null || jpeg.Length == 0)
+        {
+            Fail("encode produced no bytes");
+            return;
+        }
+
+        var frame = BuildFrame(stamp, jpeg);
+
+        // Bounded by hand: BlockingCollection's own bound would BLOCK the
+        // caller, which is the one thing that must not happen. A dropped video
+        // frame is visible to the PC as a gap in the sequence numbers.
         if (_outbox.Count >= m_queueDepth)
         {
             FramesDropped++;
             return;
         }
         _outbox.Add(frame);
+
+        if (!_loggedFirstFrame)
+        {
+            _loggedFirstFrame = true;
+            var i = stamp.Intrinsics;
+            UnityEngine.Debug.Log(
+                $"[PTS] first frame queued: {stamp.Width}x{stamp.Height} " +
+                $"jpeg={jpeg.Length}B intrinsics={(stamp.IntrinsicsValid ? "valid" : "INVALID")} " +
+                $"fx={i[0]:F2} fy={i[1]:F2} cx={i[2]:F2} cy={i[3]:F2} " +
+                $"latency={(long)(stamp.HostCamNs - stamp.CaptureNs) / 1_000_000L}ms");
+        }
+    }
+
+    private void EnsureScratch(int width, int height)
+    {
+        if (_scratch != null && _scratch.width == width && _scratch.height == height) return;
+        if (_scratch != null) Destroy(_scratch);
+        _scratch = new Texture2D(width, height, TextureFormat.RGBA32, false);
+        _rowBuffer = null;
+        UnityEngine.Debug.Log($"[PTS] staging texture {width}x{height}");
+    }
+
+    /// <summary>Reverse the row order of the staging texture in place.</summary>
+    private void FlipScratchRows()
+    {
+        var data = _scratch.GetRawTextureData<byte>();
+        var stride = _scratch.width * 4;
+        if (_rowBuffer == null || _rowBuffer.Length != stride) _rowBuffer = new byte[stride];
+        for (int top = 0, bottom = _scratch.height - 1; top < bottom; top++, bottom--)
+        {
+            var a = top * stride;
+            var b = bottom * stride;
+            for (var i = 0; i < stride; i++) _rowBuffer[i] = data[a + i];
+            for (var i = 0; i < stride; i++) data[a + i] = data[b + i];
+            for (var i = 0; i < stride; i++) data[b + i] = _rowBuffer[i];
+        }
+        _scratch.Apply(false);
     }
 
     /// <summary>A Unix-epoch DateTime to nanoseconds since that epoch.</summary>
@@ -229,23 +419,48 @@ public class PassthroughStreamer : MonoBehaviour
         return ticks <= 0 ? 0UL : (ulong)ticks * NsPerTick;
     }
 
-    private float[] TryGetIntrinsics(out bool valid)
+    /// <summary>Sensor-space intrinsics rebased onto the delivered image.</summary>
+    /// <remarks>
+    /// Mirrors PassthroughCameraAccess.CalcSensorCropRegion(): the image is the
+    /// largest centred region of the sensor with the image's aspect ratio,
+    /// scaled to the image's pixel dimensions. See the note at the top of this
+    /// file for the 160-pixel error the unconverted version shipped.
+    /// </remarks>
+    private float[] ToImageSpaceIntrinsics(out bool valid)
     {
         valid = false;
         try
         {
             var intr = m_cameraAccess.Intrinsics;
             var res = m_cameraAccess.CurrentResolution;
+            var sensor = intr.SensorResolution;
+            if (res.x <= 0 || res.y <= 0 || sensor.x <= 0 || sensor.y <= 0)
+                return new float[6];
+
+            var scale = new Vector2((float)res.x / sensor.x, (float)res.y / sensor.y);
+            scale /= Mathf.Max(scale.x, scale.y);
+            var cropW = sensor.x * scale.x;
+            var cropH = sensor.y * scale.y;
+            var cropX = sensor.x * (1f - scale.x) * 0.5f;
+            var cropY = sensor.y * (1f - scale.y) * 0.5f;
+
+            // Sensor pixels per image pixel. 1.0 whenever the image is
+            // delivered at the crop's native size, which is the common case.
+            var sx = cropW / res.x;
+            var sy = cropH / res.y;
+
             var values = new[]
             {
-                intr.FocalLength.x, intr.FocalLength.y,
-                intr.PrincipalPoint.x, intr.PrincipalPoint.y,
+                intr.FocalLength.x / sx,
+                intr.FocalLength.y / sy,
+                (intr.PrincipalPoint.x - cropX) / sx,
+                (intr.PrincipalPoint.y - cropY) / sy,
                 (float)res.x, (float)res.y,
             };
             // Zeros mean "not published yet" — true for a frame or two after
             // start and after a resolution change. Sending them with the valid
             // flag set would describe a camera with no focal length.
-            valid = values[0] > 1f && values[1] > 1f && res.x > 0 && res.y > 0;
+            valid = values[0] > 1f && values[1] > 1f;
             return values;
         }
         catch
@@ -257,9 +472,7 @@ public class PassthroughStreamer : MonoBehaviour
     // -----------------------------------------------------------------------
     // wire format (docs/quest-app-protocol.md §2.1)
     // -----------------------------------------------------------------------
-    private static byte[] BuildFrame(
-        uint seq, ulong captureNs, ulong hostCamNs, ulong sendNs,
-        Pose pose, float[] intrinsics, bool intrinsicsValid, byte[] jpeg)
+    private static byte[] BuildFrame(FrameStamp s, byte[] jpeg)
     {
         var buffer = new byte[HeaderSize + jpeg.Length];
         using (var ms = new MemoryStream(buffer))
@@ -269,26 +482,26 @@ public class PassthroughStreamer : MonoBehaviour
             // which is what the "<" in the Python struct format expects.
             w.Write(Magic);                                    //  0  4
             w.Write(ProtocolVersion);                          //  4  2
-            w.Write((ushort)(intrinsicsValid ? FlagIntrinsicsValid : 0)); // 6 2
-            w.Write(seq);                                      //  8  4
-            w.Write(captureNs);                                // 12  8
-            w.Write(hostCamNs);                                // 20  8
-            w.Write(sendNs);                                   // 28  8
+            w.Write((ushort)(s.IntrinsicsValid ? FlagIntrinsicsValid : 0)); // 6 2
+            w.Write(s.Seq);                                    //  8  4
+            w.Write(s.CaptureNs);                              // 12  8
+            w.Write(s.HostCamNs);                              // 20  8
+            w.Write(s.SendNs);                                 // 28  8
 
             // Unity left-handed, deliberately unconverted: the wrist and head
             // poses go out in the same convention and the PC converts all three
             // with one function. Converting here would mirror the camera
             // against the hand it is meant to be measured with.
-            w.Write(pose.position.x);                          // 36 28
-            w.Write(pose.position.y);
-            w.Write(pose.position.z);
-            w.Write(pose.rotation.x);
-            w.Write(pose.rotation.y);
-            w.Write(pose.rotation.z);
-            w.Write(pose.rotation.w);
+            w.Write(s.Pose.position.x);                        // 36 28
+            w.Write(s.Pose.position.y);
+            w.Write(s.Pose.position.z);
+            w.Write(s.Pose.rotation.x);
+            w.Write(s.Pose.rotation.y);
+            w.Write(s.Pose.rotation.z);
+            w.Write(s.Pose.rotation.w);
 
             for (var i = 0; i < 6; i++)                        // 64 24
-                w.Write(intrinsics != null && i < intrinsics.Length ? intrinsics[i] : 0f);
+                w.Write(s.Intrinsics != null && i < s.Intrinsics.Length ? s.Intrinsics[i] : 0f);
 
             w.Write((uint)jpeg.Length);                        // 88  4
         }
@@ -310,7 +523,7 @@ public class PassthroughStreamer : MonoBehaviour
         }
         catch (Exception ex)
         {
-            LastError = $"video connect to {ip}:{m_port} failed: {ex.Message}";
+            Fail($"video connect to {ip}:{m_port} failed: {ex.Message}");
             CloseSocket();
             // Not fatal for the app: telemetry keeps streaming without video,
             // and the recorder reports the camera as "not sending" — a state an
@@ -320,6 +533,10 @@ public class PassthroughStreamer : MonoBehaviour
 
         _running = true;
         LastError = "";
+        _loggedFirstFrame = false;
+        UnityEngine.Debug.Log($"[PTS] connected to {ip}:{m_port}, " +
+                              $"async readback={SystemInfo.supportsAsyncGPUReadback}, " +
+                              $"flip={m_flipVertical}, {m_captureHz} Hz q={m_quality}");
         _sender = new Thread(SenderLoop) { IsBackground = true, Name = "hts-video-sender" };
         _sender.Start();
         return true;
@@ -339,12 +556,14 @@ public class PassthroughStreamer : MonoBehaviour
         catch (Exception ex)
         {
             LastError = "video send failed: " + ex.Message;
+            UnityEngine.Debug.LogWarning("[PTS] " + LastError);
             _running = false;
         }
     }
 
     public void StopStreaming()
     {
+        if (_running) UnityEngine.Debug.Log("[PTS] stopping. " + StatusLine());
         _running = false;
         var sender = _sender;
         _sender = null;
@@ -362,9 +581,32 @@ public class PassthroughStreamer : MonoBehaviour
     }
 
     // -----------------------------------------------------------------------
+    // diagnostics
+    // -----------------------------------------------------------------------
+    /// <summary>Record an error and log it, but only when it changes.</summary>
+    /// <remarks>
+    /// Update() runs at 72–90 Hz, so an unguarded log here would emit thousands
+    /// of identical lines a second and push everything else out of logcat —
+    /// which is its own kind of silence.
+    /// </remarks>
+    private void Fail(string message)
+    {
+        if (LastError == message) return;
+        LastError = message;
+        UnityEngine.Debug.LogWarning("[PTS] " + message);
+    }
+
+    private void LogStatsPeriodically()
+    {
+        if (Time.unscaledTime < _nextStatsLog) return;
+        _nextStatsLog = Time.unscaledTime + 5f;
+        UnityEngine.Debug.Log("[PTS] " + StatusLine());
+    }
+
+    // -----------------------------------------------------------------------
     // runtime reconfiguration, driven from the PC (protocol §3)
     // -----------------------------------------------------------------------
-    /// <summary>`!cmd video res=1280x960 fps=10 quality=80`</summary>
+    /// <summary>`!cmd video res=1280x1280 fps=10 quality=80`</summary>
     public void Configure(int width, int height, float fps, int quality)
     {
         if (fps > 0) m_captureHz = Mathf.Clamp(fps, 1f, 30f);
@@ -372,10 +614,20 @@ public class PassthroughStreamer : MonoBehaviour
         if (width > 0 && height > 0 && m_cameraAccess != null)
         {
             // A resolution change restarts the camera, so the intrinsics go
-            // stale for a frame or two — TryGetIntrinsics clears the valid flag
-            // until they come back and the PC keeps the last good set.
+            // stale for a frame or two — ToImageSpaceIntrinsics clears the
+            // valid flag until they come back and the PC keeps the last good
+            // set.
             m_cameraAccess.RequestedResolution = new Vector2Int(width, height);
         }
+        UnityEngine.Debug.Log($"[PTS] configured {m_captureHz} Hz q={m_quality} " +
+                              $"res={width}x{height}");
+    }
+
+    /// <summary>`!cmd video flip=0|1`</summary>
+    public void SetFlipVertical(bool on)
+    {
+        m_flipVertical = on;
+        UnityEngine.Debug.Log($"[PTS] flip={on}");
     }
 
     public string StatusLine()

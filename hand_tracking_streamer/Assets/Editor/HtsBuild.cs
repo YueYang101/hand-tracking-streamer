@@ -41,6 +41,9 @@ public static class HtsBuild
     /// signature mismatch and the reference app has to be uninstalled.</summary>
     private const string PackageId = "com.yang.hts_forked";
 
+    //: Passthrough capture size. See WireScene for why it is 1280x1280.
+    private static readonly Vector2Int CameraResolution = new Vector2Int(1280, 1280);
+
     // -----------------------------------------------------------------------
     // scene wiring
     // -----------------------------------------------------------------------
@@ -87,8 +90,32 @@ public static class HtsBuild
         {
             camera = streamer.gameObject.AddComponent<PassthroughCameraAccess>();
             camera.CameraPosition = PassthroughCameraAccess.CameraPositionType.Left;
-            camera.RequestedResolution = new Vector2Int(1280, 960);
-            Log("added PassthroughCameraAccess (Left, 1280x960)");
+            Log("added PassthroughCameraAccess (Left)");
+            changed = true;
+        }
+
+        // Enforced on every wire, not just on creation: the scene was first
+        // built asking for 1280x960 and an already-serialized component would
+        // otherwise keep that forever.
+        //
+        // 1280x1280 is the full sensor (HzOS v83+). Measured on this headset,
+        // fx = fy = 868.165 px, so the vertical field of view goes from 57.9°
+        // at 1280x960 to 72.8° here — the difference between the wrist leaving
+        // frame when you look down at your hand and it staying in. It also
+        // makes the sensor crop the identity, which removes the rescale in
+        // PassthroughStreamer.ToImageSpaceIntrinsics from the error budget.
+        // MRUK falls back to the nearest supported size with a warning if an
+        // older OS cannot do it.
+        if (camera.RequestedResolution != CameraResolution)
+        {
+            camera.RequestedResolution = CameraResolution;
+            Log($"set RequestedResolution {CameraResolution.x}x{CameraResolution.y}");
+            changed = true;
+        }
+        if (camera.CameraPosition != PassthroughCameraAccess.CameraPositionType.Left)
+        {
+            camera.CameraPosition = PassthroughCameraAccess.CameraPositionType.Left;
+            Log("set CameraPosition Left");
             changed = true;
         }
 

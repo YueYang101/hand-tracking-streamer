@@ -219,7 +219,7 @@ public class ControlChannel : MonoBehaviour
             return;
         }
 
-        int width = 0, height = 0, quality = 0;
+        int width = 0, height = 0, quality = 0, flip = -1;
         float fps = 0f;
         for (var i = 1; i < parts.Length; i++)
         {
@@ -237,6 +237,9 @@ public class ControlChannel : MonoBehaviour
                     break;
                 case "fps": float.TryParse(kv[1], out fps); break;
                 case "quality": int.TryParse(kv[1], out quality); break;
+                // -1 means "not mentioned", so `!cmd video fps=5` does not
+                // silently reset the row order the operator just corrected.
+                case "flip": flip = kv[1] == "1" || kv[1] == "on" ? 1 : 0; break;
             }
         }
 
@@ -246,8 +249,9 @@ public class ControlChannel : MonoBehaviour
             Reply("video no-streamer");
             return;
         }
+        if (flip >= 0) streamer.SetFlipVertical(flip == 1);
         streamer.Configure(width, height, fps, quality);
-        Reply($"video res={width}x{height} fps={fps} quality={quality}");
+        Reply($"video res={width}x{height} fps={fps} quality={quality} flip={flip}");
     }
 
     private static bool IsOn(string[] parts, int index)
