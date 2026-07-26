@@ -36,6 +36,10 @@ public class AppManager : MonoBehaviour
     public Toggle headPoseToggle;
     public bool TrackHeadPose => headPoseToggle != null && headPoseToggle.isOn;
 
+    [Tooltip("Stream passthrough camera frames on port 8001 (Quest 3/3S only).")]
+    public Toggle passthroughToggle;
+    public bool StreamPassthrough => passthroughToggle != null && passthroughToggle.isOn;
+
     [Header("Interaction Settings")]
     public GameObject[] rayInteractors;
 
@@ -92,10 +96,37 @@ public class AppManager : MonoBehaviour
         PlayerPrefs.SetString("SavedIP", ipInputField.text);
         PlayerPrefs.SetString("SavedPort", portInputField.text);
         PlayerPrefs.SetInt("SavedHandMode", handDropdown.value);
-        
+
+        // The toggles. Saved here AND on every change (see WireToggle) so a
+        // setting survives a session the operator abandoned before pressing
+        // Start — previously they reset to their scene defaults every launch,
+        // which meant re-ticking Head pose every single time.
+        SaveToggle("SavedShowLandmarks", visualizationToggle);
+        SaveToggle("SavedShowDebug", debugInfoToggle);
+        SaveToggle("SavedVideoStream", videoStreamToggle);
+        SaveToggle("SavedHeadPose", headPoseToggle);
+        SaveToggle("SavedPassthrough", passthroughToggle);
+
         // Force write to disk immediately
-        PlayerPrefs.Save(); 
+        PlayerPrefs.Save();
         Debug.Log("[AppManager] Config Saved.");
+    }
+
+    private static void SaveToggle(string key, Toggle toggle)
+    {
+        if (toggle != null) PlayerPrefs.SetInt(key, toggle.isOn ? 1 : 0);
+    }
+
+    private static void LoadToggle(string key, Toggle toggle, bool fallback)
+    {
+        if (toggle == null) return;
+        toggle.isOn = PlayerPrefs.HasKey(key) ? PlayerPrefs.GetInt(key) == 1 : fallback;
+    }
+
+    private void WireToggle(Toggle toggle)
+    {
+        if (toggle == null) return;
+        toggle.onValueChanged.AddListener(delegate { SaveConfig(); });
     }
 
     private void LoadConfig()
@@ -125,6 +156,55 @@ public class AppManager : MonoBehaviour
         {
             handDropdown.value = PlayerPrefs.GetInt("SavedHandMode");
         }
+
+        // 5. Toggles. Head pose defaults ON because a recording made without it
+        //    cannot be re-expressed in head coordinates afterwards, and that is
+        //    not recoverable. Debug defaults OFF — it now only drives the HUD;
+        //    the `t=` timestamp it used to gate is sent unconditionally.
+        LoadToggle("SavedShowLandmarks", visualizationToggle, true);
+        LoadToggle("SavedShowDebug", debugInfoToggle, false);
+        LoadToggle("SavedVideoStream", videoStreamToggle, false);
+        LoadToggle("SavedHeadPose", headPoseToggle, true);
+        LoadToggle("SavedPassthrough", passthroughToggle, true);
+
+        // Persist on change, not only when Start is pressed: a toggle flipped
+        // and then left alone is still the operator's intent for next time.
+        WireToggle(visualizationToggle);
+        WireToggle(debugInfoToggle);
+        WireToggle(videoStreamToggle);
+        WireToggle(headPoseToggle);
+        WireToggle(passthroughToggle);
+    }
+
+    // --- remote control (docs/quest-app-protocol.md §3) -------------------
+    // The PC's equivalents of reaching into the menu. Setting the toggle rather
+    // than a private field is deliberate: it fires WireToggle -> SaveConfig, so
+    // a remotely-set option is remembered exactly like a hand-set one, and the
+    // in-VR menu shows the truth.
+    public void SetPassthrough(bool on)
+    {
+        if (passthroughToggle != null) passthroughToggle.isOn = on;
+    }
+
+    public void SetHeadPose(bool on)
+    {
+        if (headPoseToggle != null) headPoseToggle.isOn = on;
+    }
+
+    public void SetHandMode(string mode)
+    {
+        if (handDropdown == null) return;
+        int index;
+        switch (mode.ToLowerInvariant())
+        {
+            case "both":  index = 0; break;
+            case "left":  index = 1; break;
+            case "right": index = 2; break;
+            default:      index = handDropdown.value; break;
+        }
+        handDropdown.value = index;
+        SelectedHandMode = index;
+        SaveConfig();
     }
 
     private void Update()

@@ -172,6 +172,10 @@ public class HeadPoseStreamer : MonoBehaviour
             {
                 byte[] data = Encoding.UTF8.GetBytes(message + "\n");
                 _tcpStream.Write(data, 0, data.Length);
+                // See HandLandmarkStreamer.SendData — the PC broadcasts control
+                // commands to every socket, and an unread buffer eventually
+                // blocks its writes.
+                ControlChannel.DrainInbound(_tcpStream);
             }
         }
         catch (Exception ex)

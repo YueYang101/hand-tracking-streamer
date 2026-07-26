@@ -114,7 +114,12 @@ public class HandLandmarkStreamer : MonoBehaviour
         _sbPacket.Clear();
         _sbLog.Clear();
 
-        bool addDebugHeaderMeta = AppManager.Instance != null && AppManager.Instance.ShowDebugInfo;
+        // Always on. `t` is the only timestamp the headset ever reports, and the
+        // recorder's entire device-clock basis (I1) depends on it: with the Debug
+        // toggle off it silently falls back to a synthetic grid for the whole
+        // session, and nothing in the UI says so. ~40 bytes a line is not worth
+        // that failure mode. The toggle still drives the on-screen HUD.
+        bool addDebugHeaderMeta = true;
 
         uint frameId = 0;
         ulong sendTimestampNs = 0;
@@ -270,6 +275,11 @@ public class HandLandmarkStreamer : MonoBehaviour
             {
                 byte[] data = Encoding.UTF8.GetBytes(message + "\n");
                 _tcpStream.Write(data, 0, data.Length);
+                // The PC broadcasts control commands to every socket the headset
+                // opened, because it cannot tell which one is the control
+                // channel. This one never reads, so without a drain its receive
+                // buffer fills and TCP flow control blocks the PC's next write.
+                ControlChannel.DrainInbound(_tcpStream);
             }
         }
         catch (Exception ex)
@@ -311,8 +321,38 @@ public class HandLandmarkStreamer : MonoBehaviour
           .Append(" | f = ")
           .Append(frameId)
           .Append(" | t = ")
-          .Append(sendTimestampNs)
-          .Append(":");
+          .Append(sendTimestampNs);
+
+        // Tracking confidence, as INTEGERS. The stock Python SDK parses every
+        // header value with int() and RAISES on failure, so a float here would
+        // take down any unmodified receiver on the network. Integers it ignores
+        // silently, which is what makes this backward compatible.
+        // Meta's TrackingConfidence has exactly two members, so booleans are the
+        // honest encoding anyway. See docs/quest-app-protocol.md §1.1.
+        sb.Append(" | c = ").Append(_hand.IsHighConfidence ? 1 : 0)
+          .Append(" | fc = ").Append(FingerConfidenceBits())
+          .Append(" | v = ").Append(_hand.IsTrackedDataValid ? 1 : 0)
+          .Append(" | s = ").Append(Mathf.RoundToInt(_hand.Scale * 1000f));
+
+        sb.Append(":");
+    }
+
+    /// <summary>Per-finger high-confidence flags, bit 0 = thumb .. bit 4 = little.</summary>
+    /// <remarks>
+    /// Bit order is a wire contract. Read the other way round, "thumb+index
+    /// high" becomes "ring+little high" — a plausible-looking hand posture, so
+    /// the mistake would never be noticed by eye. Pinned on the PC side by
+    /// tests/test_hts_wire.py::test_the_finger_bitmask_maps_bit0_to_the_thumb.
+    /// </remarks>
+    private int FingerConfidenceBits()
+    {
+        var bits = 0;
+        if (_hand.GetFingerIsHighConfidence(HandFinger.Thumb))  bits |= 1 << 0;
+        if (_hand.GetFingerIsHighConfidence(HandFinger.Index))  bits |= 1 << 1;
+        if (_hand.GetFingerIsHighConfidence(HandFinger.Middle)) bits |= 1 << 2;
+        if (_hand.GetFingerIsHighConfidence(HandFinger.Ring))   bits |= 1 << 3;
+        if (_hand.GetFingerIsHighConfidence(HandFinger.Pinky))  bits |= 1 << 4;
+        return bits;
     }
 
     private void AppendVector3(StringBuilder sb, Vector3 vec)
