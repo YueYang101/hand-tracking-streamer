@@ -3921,6 +3921,8 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   _ovrCameraRig: {fileID: 1166254299}
+  _leftHand: {fileID: 0}
+  _rightHand: {fileID: 0}
   _requireOvrHands: 1
 --- !u!114 &457266828
 MonoBehaviour:
@@ -5562,6 +5564,7 @@ GameObject:
   - component: {fileID: 616585908}
   - component: {fileID: 616585909}
   - component: {fileID: 616585910}
+  - component: {fileID: 616585911}
   m_Layer: 5
   m_Name: MainMenuCanvas
   m_TagString: Untagged
@@ -5714,6 +5717,8 @@ MonoBehaviour:
   debugInfoToggle: {fileID: 1814247395}
   videoStreamToggle: {fileID: 239974798}
   headPoseToggle: {fileID: 1131683154}
+  passthroughToggle: {fileID: 0}
+  passthroughDefault: 1
   rayInteractors:
   - {fileID: 1042446427}
   - {fileID: 424537388}
@@ -5735,6 +5740,20 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   distanceFromHead: 1
   heightOffset: -0.1
+--- !u!114 &616585911
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 616585901}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 4595d3f1a3e724e459125e594457dcbe, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  m_logToHUD: 1
+  m_hudLogSource: Left
 --- !u!1 &618551963
 GameObject:
   m_ObjectHideFlags: 0
@@ -10512,7 +10531,6 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 7e933e81d3c20c74ea6fdc708a67e3a5, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  useRecommendedMSAALevel: 1
   _monoscopic: 0
   _sharpenType: 0
   _enableDynamicResolution: 1
@@ -10567,6 +10585,7 @@ MonoBehaviour:
   requestEyeTrackingPermissionOnStartup: 0
   requestScenePermissionOnStartup: 1
   requestRecordAudioPermissionOnStartup: 0
+  requestPassthroughCameraAccessPermissionOnStartup: 0
   _localDimming: 1
   _trackingOriginType: 1
   usePositionTracking: 1
@@ -12681,6 +12700,72 @@ Transform:
   m_Children:
   - {fileID: 320962475}
   m_Father: {fileID: 1077609348}
+  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!1 &1391910802
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  serializedVersion: 6
+  m_Component:
+  - component: {fileID: 1391910805}
+  - component: {fileID: 1391910804}
+  - component: {fileID: 1391910803}
+  m_Layer: 0
+  m_Name: PassthroughStreamer
+  m_TagString: Untagged
+  m_Icon: {fileID: 0}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 1
+--- !u!114 &1391910803
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1391910802}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: ef9a7893e57c04c0db4114c70954b915, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  CameraPosition: 0
+  RequestedResolution: {x: 1280, y: 960}
+  TargetMaterial: {fileID: 0}
+  _texturePropertyName: 
+--- !u!114 &1391910804
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1391910802}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 3ec101e2817c5476c88316828fad926d, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  m_cameraAccess: {fileID: 1391910803}
+  m_port: 8001
+  m_captureHz: 10
+  m_quality: 80
+  m_queueDepth: 4
+--- !u!4 &1391910805
+Transform:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1391910802}
+  serializedVersion: 2
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
 --- !u!1 &1397154441
 GameObject:
@@ -20416,3 +20501,4 @@ SceneRoots:
   - {fileID: 1312694368}
   - {fileID: 616585905}
   - {fileID: 1568247185}
+  - {fileID: 1391910805}

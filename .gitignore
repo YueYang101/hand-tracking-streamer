@@ -46,3 +46,23 @@ coverage.xml
 
 # Unity build artifact
 *_DoNotShip
+# ---------------------------------------------------------------------------
+# Unity — added 2026-07-26. Upstream's .gitignore is a Python one and covers
+# none of this, so `git add -A` tries to hash several GB of Library/ plus a
+# 136 MB APK and appears to hang.
+# ---------------------------------------------------------------------------
+/hand_tracking_streamer/[Ll]ibrary/
+/hand_tracking_streamer/[Tt]emp/
+/hand_tracking_streamer/[Oo]bj/
+/hand_tracking_streamer/[Bb]uild/
+/hand_tracking_streamer/[Bb]uilds/
+/hand_tracking_streamer/[Ll]ogs/
+/hand_tracking_streamer/[Uu]ser[Ss]ettings/
+/hand_tracking_streamer/MemoryCaptures/
+/hand_tracking_streamer/Recordings/
+*.apk
+*.aab
+*.csproj
+*.sln
+*.unityproj
+sysinfo.txt

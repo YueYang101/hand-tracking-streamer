@@ -135,7 +135,27 @@ public static class HtsBuild
 
         // Verified already correct on this project, but set explicitly so a
         // fresh clone does not depend on inherited state.
+        //
+        // minSdk 32 is what the Passthrough Camera API requires. It is only a
+        // manifest attribute, so the android-32 platform does not have to be
+        // installed for it.
         PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel32;
+
+        // targetSdk drives compileSdkVersion, and THAT needs the platform on
+        // disk. The project inherited target=32, which Unity's bundled SDK does
+        // not ship (it has 34/35/36 only), so Gradle tried to download it and
+        // died on unaccepted SDK licences:
+        //
+        //   Failed to install the following Android SDK packages as some
+        //   licences have not been accepted.  platforms;android-32
+        //
+        // Targeting 34 uses what is already installed — no download, no licence
+        // prompt — and matches the headset, which runs Android 14 / API 34.
+        // Accepting Google's SDK licences non-interactively would work too, but
+        // that is a legal agreement and not something a build script should
+        // click through on someone's behalf.
+        PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevel34;
+
         PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
         PlayerSettings.SetScriptingBackend(target, ScriptingImplementation.IL2CPP);
         PlayerSettings.SetGraphicsAPIs(BuildTarget.Android,
