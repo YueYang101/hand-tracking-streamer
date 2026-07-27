@@ -152,11 +152,18 @@ public class PassthroughStreamer : MonoBehaviour
     //: about 13.5 MB/s — under a third of it. The hand-pose stream is ~70 KB/s
     //: and invisible next to either.
     //:
-    //: The limit is CPU. One 1280x1280 encode costs ~33 ms on device, so a
-    //: single encoder thread tops out near 30 fps no matter how much bandwidth
-    //: is free. Two threads clear 60 fps with headroom; the XR2 Gen 2 has cores
-    //: to spare and the main thread is not one of them.
-    private const int EncoderThreads = 2;
+    //: The limit is CPU. One 1280x1280 encode costs 26-40 ms on device
+    //: depending on how much detail the scene has, so a single encoder thread
+    //: tops out near 30 fps no matter how much bandwidth is free.
+    //:
+    //: Three rather than two because the cost is scene-dependent, and it is the
+    //: worst case that matters: at 40 ms two threads ceil at 50 fps, which is
+    //: exactly where the camera itself was measured (~49 Hz), so a busy scene
+    //: would have started dropping frames. Three lifts the encoder ceiling to
+    //: 75 fps at that same cost and leaves the camera as the only limit — which
+    //: is where a limit should be. The XR2 Gen 2 has the cores, and the main
+    //: thread is not one of them.
+    private const int EncoderThreads = 3;
 
     //: Frames held back waiting for an earlier one to finish encoding. With
     //: several encoders running, frame N+1 can finish before frame N — and a
@@ -305,8 +312,29 @@ public class PassthroughStreamer : MonoBehaviour
         LogStatsPeriodically();
         if (!m_cameraAccess.IsPlaying) return;
 
+        // Accumulate against the period and SUBTRACT it below rather than
+        // zeroing, so the leftover carries into the next frame.
+        //
+        // Zeroing quantises the capture rate to the app's frame rate: at 72 Hz
+        // the frame is 13.89 ms, so a 16.67 ms period is only ever reached on
+        // every second frame and the true ceiling is 36 fps, not the 60 asked
+        // for. Measured on device before this: "29.6/60 Hz" — 36 minus the
+        // staleness skips below. Carrying the remainder fires 5 times in every
+        // 6 app frames, which is exactly 60.
+        // At the camera's own rate the timer can only lose frames, so skip it.
+        //
+        // The gate exists to capture LESS often than the camera produces. When
+        // the target is the camera's rate, the two are the same ~60 Hz but they
+        // are not phase-locked, so the timer's firing instants and the camera's
+        // fresh-frame instants drift past each other and every near-miss is a
+        // frame thrown away. Measured: 53/60 with the timer, and the staleness
+        // counter climbing the whole time. Capturing on every fresh exposure
+        // instead gives exactly what the camera produces, which is the most
+        // anyone can ask for.
+        var period = 1f / Mathf.Max(1f, m_captureHz);
+        var everyFreshFrame = m_captureHz >= MaxCaptureHz;
         _timer += Time.deltaTime;
-        if (_timer < 1f / Mathf.Max(1f, m_captureHz)) return;
+        if (!everyFreshFrame && _timer < period) return;
 
         // Encoding the same camera frame twice would put two rows in raw.rrd
         // with different device_ts for one exposure — a duplicate that looks
@@ -322,7 +350,10 @@ public class PassthroughStreamer : MonoBehaviour
             FramesSkippedStale++;
             return;
         }
-        _timer = 0f;
+        // Subtract, never zero — see the note above the accumulator.
+        // Clamped so a long stall (a hitch, or the app being paused)
+        // cannot bank credit for a burst of back-to-back captures.
+        _timer = everyFreshFrame ? 0f : Mathf.Min(_timer - period, period);
 
         CaptureAndQueue();
     }

@@ -76,6 +76,17 @@ public static class HtsBuild
         return true;
     }
 
+    /// <summary>Set a serialized bool, reporting whether it changed.</summary>
+    private static bool SetBool(SerializedObject so, string path, bool value)
+    {
+        var p = so.FindProperty(path);
+        if (p == null) throw new Exception($"{so.targetObject.GetType().Name} has no {path} field");
+        if (p.boolValue == value) return false;
+        Log($"set {path} {p.boolValue} -> {value}");
+        p.boolValue = value;
+        return true;
+    }
+
     /// <summary>Set a serialized int, reporting whether it changed.</summary>
     private static bool SetInt(SerializedObject so, string path, int value)
     {
@@ -186,6 +197,25 @@ public static class HtsBuild
         if (SetFloat(so, "m_captureHz", CaptureHz)) changed = true;
         if (SetInt(so, "m_quality", CaptureQuality)) changed = true;
         so.ApplyModifiedPropertiesWithoutUndo();
+
+        // --- in-headset behaviour --------------------------------------------
+        // Both of these are serialized in the scene, so setting them in C# alone
+        // would change nothing on device — the same trap m_captureHz fell into.
+        var appSo = new SerializedObject(appManager);
+        if (SetBool(appSo, "autoStartStreaming", true)) changed = true;
+        appSo.ApplyModifiedPropertiesWithoutUndo();
+
+        var recenter = FindComponentInScene<MenuRecenter>(scene);
+        if (recenter == null)
+        {
+            Log("WARNING: no MenuRecenter in the scene; the menu will not follow the head");
+        }
+        else
+        {
+            var menuSo = new SerializedObject(recenter);
+            if (SetBool(menuSo, "follow", true)) changed = true;
+            menuSo.ApplyModifiedPropertiesWithoutUndo();
+        }
 
         if (changed)
         {

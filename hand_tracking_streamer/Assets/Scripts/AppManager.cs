@@ -66,6 +66,14 @@ public class AppManager : MonoBehaviour
     [Header("Logging Settings")]
     public string targetLogSource = "Left"; 
 
+    [Header("Automation")]
+    [Tooltip("Begin streaming as soon as the app can reach the recorder, with " +
+             "no Start press. Retries until the recorder is listening.")]
+    public bool autoStartStreaming = true;
+
+    [Tooltip("Seconds between auto-start attempts while the recorder is absent.")]
+    public float autoStartRetryS = 3.0f;
+
     [Header("Status")]
     public bool isStreaming = false;
     private string _connectionErrorMessage = ""; 
@@ -238,8 +246,36 @@ public class AppManager : MonoBehaviour
         if (!isStreaming)
         {
             ValidateNetwork();
+            TryAutoStart();
         }
     }
+
+    // -----------------------------------------------------------------------
+    // auto-start
+    // -----------------------------------------------------------------------
+    /// <summary>Start streaming without a Start press, and keep trying.</summary>
+    /// <remarks>
+    /// A retry loop rather than a single attempt at launch, because the app is
+    /// usually running before the recorder is: the headset is put on, and only
+    /// then does someone reach for the laptop. One attempt would simply fail.
+    ///
+    /// It deliberately does NOT restart after <see cref="StopStreaming"/>. That
+    /// is the wearer pressing Stop, and an auto-start that immediately undoes it
+    /// makes the Stop button useless — the only way out would be to quit the
+    /// app. A disconnection is different: nobody asked for that, so
+    /// HandleDisconnection leaves auto-start armed and the link comes back on
+    /// its own when the recorder returns.
+    /// </remarks>
+    private void TryAutoStart()
+    {
+        if (!autoStartStreaming || _userStopped) return;
+        if (Time.unscaledTime < _nextAutoStartAt) return;
+        _nextAutoStartAt = Time.unscaledTime + Mathf.Max(0.5f, autoStartRetryS);
+        OnStartStreaming();
+    }
+
+    private bool _userStopped;
+    private float _nextAutoStartAt;
     
     private void OnDestroy()
     {
@@ -316,6 +352,7 @@ private void OnProtocolChanged(int index)
 
     public async void OnStartStreaming()
     {
+        _userStopped = false;          // a manual Start re-arms auto-start
         ClearError();
         ServerIP = ipInputField.text;
         
@@ -468,6 +505,7 @@ private void OnProtocolChanged(int index)
 
     public void StopStreaming()
     {
+        _userStopped = true;           // the wearer asked; do not undo it
         isStreaming = false;
         ClearError();
         StopVideoSessionAsync("user_stop");
