@@ -54,6 +54,17 @@ public static class HtsBuild
     //: JPEG quality. 80 is visually clean and roughly halves 95's byte count.
     private const int CaptureQuality = 80;
 
+    //: Which passthrough camera to open. RIGHT because the band goes on the
+    //: right wrist: the nearer camera sees the tag at less of an angle, and a
+    //: tag viewed obliquely loses corner precision before it loses detection.
+    //: The two are 64 mm apart so the difference is small, but it is free.
+    //:
+    //: Not baked in — `!cmd video camera=left|right` switches it at runtime, so
+    //: changing wrists costs a command rather than a rebuild. This is only the
+    //: value the APK starts with.
+    private const PassthroughCameraAccess.CameraPositionType CameraSide =
+        PassthroughCameraAccess.CameraPositionType.Right;
+
     /// <summary>Set a serialized float, reporting whether it changed.</summary>
     private static bool SetFloat(SerializedObject so, string path, float value)
     {
@@ -114,15 +125,15 @@ public static class HtsBuild
         // --- the camera itself ---------------------------------------------
         // One PassthroughCameraAccess = one physical camera. A single camera is
         // all a planar tag of known size needs; stereo would add cost and no
-        // information. Left is arbitrary but must be stable across sessions,
-        // because the recorded intrinsics and extrinsics belong to whichever
-        // one this is.
+        // information. Which one is CameraSide above, and whichever it is must
+        // be recorded, because the intrinsics and the lens offset belong to that
+        // camera — meta.json stores them per session for exactly this reason.
         var camera = FindComponentInScene<PassthroughCameraAccess>(scene);
         if (camera == null)
         {
             camera = streamer.gameObject.AddComponent<PassthroughCameraAccess>();
-            camera.CameraPosition = PassthroughCameraAccess.CameraPositionType.Left;
-            Log("added PassthroughCameraAccess (Left)");
+            camera.CameraPosition = CameraSide;
+            Log($"added PassthroughCameraAccess ({CameraSide})");
             changed = true;
         }
 
@@ -144,10 +155,10 @@ public static class HtsBuild
             Log($"set RequestedResolution {CameraResolution.x}x{CameraResolution.y}");
             changed = true;
         }
-        if (camera.CameraPosition != PassthroughCameraAccess.CameraPositionType.Left)
+        if (camera.CameraPosition != CameraSide)
         {
-            camera.CameraPosition = PassthroughCameraAccess.CameraPositionType.Left;
-            Log("set CameraPosition Left");
+            camera.CameraPosition = CameraSide;
+            Log($"set CameraPosition {CameraSide}");
             changed = true;
         }
 

@@ -141,6 +141,9 @@ public class PassthroughStreamer : MonoBehaviour
     //: m_captureHz until FramesDropped starts climbing, then back off.
     private const float MaxCaptureHz = 60f;
 
+    //: Seconds between TCP connect attempts when the recorder is not listening.
+    private const float ConnectRetryS = 1.0f;
+
     private TcpClient _tcp;
     private NetworkStream _stream;
     private Thread _sender;
@@ -157,6 +160,7 @@ public class PassthroughStreamer : MonoBehaviour
     private volatile bool _running;
     private bool _permissionRequested;
     private float _nextStatsLog;
+    private float _nextConnectAt;
     private bool _loggedFirstFrame;
 
     // Diagnostics surfaced on the in-headset HUD, because a video channel that
@@ -247,7 +251,18 @@ public class PassthroughStreamer : MonoBehaviour
             return;
         }
 
-        if (!_running && !StartStreaming()) return;
+        // Back off between connect attempts. StartStreaming does a BLOCKING
+        // TcpClient.Connect, and Update runs at 72-90 Hz: with nothing
+        // listening on the PC that is a connect attempt every frame, each one
+        // stalling the main thread — which is the hand-pose thread — on a
+        // syscall that can only fail. One attempt a second finds the recorder
+        // just as fast and costs nothing while it is absent.
+        if (!_running)
+        {
+            if (Time.unscaledTime < _nextConnectAt) return;
+            _nextConnectAt = Time.unscaledTime + ConnectRetryS;
+            if (!StartStreaming()) return;
+        }
         LogStatsPeriodically();
         if (!m_cameraAccess.IsPlaying) return;
 
@@ -809,12 +824,51 @@ public class PassthroughStreamer : MonoBehaviour
         UnityEngine.Debug.Log($"[PTS] flip={on}");
     }
 
+    /// <summary>`!cmd video camera=left|right` — switch eye without a rebuild.</summary>
+    /// <remarks>
+    /// Which camera is used is a *session* decision, not a build decision: the
+    /// band goes on whichever wrist the subject is using, and the camera nearer
+    /// that wrist sees the tag at less of an angle. Baking it into the APK meant
+    /// a ten-minute rebuild to answer a question that takes one line to ask.
+    ///
+    /// MRUK reads CameraPosition in Play(), which OnEnable calls and OnDisable
+    /// undoes, so toggling `enabled` is the supported way to re-open the other
+    /// camera. The texture is destroyed and reallocated, and Intrinsics are
+    /// republished — which the PC notices on its own, because it keys its camera
+    /// model on the intrinsics rather than on a name.
+    ///
+    /// The two are distinguishable from the numbers alone, which is worth
+    /// knowing when checking that this did what it said: on this headset the
+    /// left camera reports cx = 640.07 and the right cx = 634.93.
+    /// </remarks>
+    public void SetCamera(bool right)
+    {
+        if (m_cameraAccess == null) { Fail("no PassthroughCameraAccess to switch"); return; }
+        var wanted = right
+            ? PassthroughCameraAccess.CameraPositionType.Right
+            : PassthroughCameraAccess.CameraPositionType.Left;
+        if (m_cameraAccess.CameraPosition == wanted && m_cameraAccess.enabled) return;
+
+        m_cameraAccess.enabled = false;            // OnDisable -> Stop + free texture
+        m_cameraAccess.CameraPosition = wanted;
+        m_cameraAccess.enabled = true;             // OnEnable  -> Play on the new index
+        // The staging texture belongs to the old resolution until the new camera
+        // publishes one; EnsureScratch reallocates on the next frame anyway.
+        UnityEngine.Debug.Log($"[PTS] camera={(right ? "right" : "left")}");
+    }
+
+    /// <summary>Which camera is open right now, for the status line.</summary>
+    public string CameraName =>
+        m_cameraAccess == null ? "none"
+        : m_cameraAccess.CameraPosition == PassthroughCameraAccess.CameraPositionType.Right
+            ? "right" : "left";
+
     public string StatusLine()
     {
         // app= is the number that matters most and is easiest to forget: the
         // hand pose is written from Update(), so the app's frame rate IS the
         // hand rate. If it sags when video is on, video is the cause.
-        return $"video {(ShouldRun ? "on" : "off")} sent={FramesSent} " +
+        return $"video {(ShouldRun ? "on" : "off")} cam={CameraName} sent={FramesSent} " +
                $"{SentHz:F1}/{m_captureHz:F0} Hz encode={EncodeMs:F1}ms " +
                $"app={AppHz:F0}Hz dropped={FramesDropped} stale={FramesSkippedStale} " +
                $"q={_encodeQueue.Count}" +

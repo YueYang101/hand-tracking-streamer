@@ -219,7 +219,7 @@ public class ControlChannel : MonoBehaviour
             return;
         }
 
-        int width = 0, height = 0, quality = 0, flip = -1;
+        int width = 0, height = 0, quality = 0, flip = -1, camera = -1;
         float fps = 0f;
         for (var i = 1; i < parts.Length; i++)
         {
@@ -240,6 +240,12 @@ public class ControlChannel : MonoBehaviour
                 // -1 means "not mentioned", so `!cmd video fps=5` does not
                 // silently reset the row order the operator just corrected.
                 case "flip": flip = kv[1] == "1" || kv[1] == "on" ? 1 : 0; break;
+                case "camera":
+                case "eye":
+                    var side = kv[1].ToLowerInvariant();
+                    if (side == "right" || side == "r") camera = 1;
+                    else if (side == "left" || side == "l") camera = 0;
+                    break;
             }
         }
 
@@ -249,9 +255,13 @@ public class ControlChannel : MonoBehaviour
             Reply("video no-streamer");
             return;
         }
+        // Camera first: switching restarts the capture, so anything configured
+        // before it would be applied to a camera that is about to be torn down.
+        if (camera >= 0) streamer.SetCamera(camera == 1);
         if (flip >= 0) streamer.SetFlipVertical(flip == 1);
         streamer.Configure(width, height, fps, quality);
-        Reply($"video res={width}x{height} fps={fps} quality={quality} flip={flip}");
+        Reply($"video camera={streamer.CameraName} res={width}x{height} "
+              + $"fps={fps} quality={quality} flip={flip}");
     }
 
     private static bool IsOn(string[] parts, int index)
