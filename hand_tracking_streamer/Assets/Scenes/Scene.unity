@@ -12758,7 +12758,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   m_cameraAccess: {fileID: 1391910803}
   m_port: 8001
-  m_captureHz: 30
+  m_captureHz: 60
   m_quality: 80
   m_queueDepth: 4
   m_flipVertical: 0

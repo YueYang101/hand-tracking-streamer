@@ -122,31 +122,56 @@ public class PassthroughStreamer : MonoBehaviour
     //: the Unix epoch — into the nanoseconds the wire format carries.
     private const long NsPerTick = 100L;
 
-    //: At most this many GPU readbacks in flight. Two keeps the pipeline busy
-    //: without letting a slow frame queue up a backlog of stale images.
-    private const int MaxPendingReadbacks = 2;
+    //: At most this many GPU readbacks in flight. One more than the encoder
+    //: count, so every encoder can be busy while the next readback lands —
+    //: fewer would idle a thread at 60 fps, more would only buy a backlog of
+    //: stale images.
+    private const int MaxPendingReadbacks = EncoderThreads + 1;
 
     //: Ceiling on the capture rate. 60 because that is the camera's own rate
     //: (Meta documents "data rate 60 Hz", and this headset's Camera2 minimum
     //: frame duration reads 16 666 666 ns), so asking for more cannot produce
     //: more — it would only re-send frames the staleness check already rejects.
     //:
-    //: Reaching 60 is a different question from being allowed to ask for it.
-    //: The readback is asynchronous and nearly free on the main thread, but
-    //: EncodeToJPG is not, and it runs there. At 1280x1280 the encode is the
-    //: budget: 60 Hz leaves 16.7 ms per frame for the encode *and* everything
-    //: else the app does, including the hand tracking this rig actually exists
-    //: to record. StatusLine() reports the measured encode cost and the
-    //: achieved rate so the ceiling is a number rather than a guess — raise
-    //: m_captureHz until FramesDropped starts climbing, then back off.
+    //: Reaching 60 is a different question from being allowed to ask for it,
+    //: and the answer is CPU rather than bandwidth. Measured: one 1280x1280
+    //: encode costs ~33 ms, so one encoder thread stops near 30 fps. The link
+    //: is nowhere near it — this headset negotiates USB 2.0 and still moves
+    //: 42.5 MB/s, against the ~13.5 MB/s that 60 fps of q80 needs. Hence
+    //: EncoderThreads. StatusLine reports the measured encode cost and the
+    //: achieved rate, so the ceiling stays a number rather than a guess.
     private const float MaxCaptureHz = 60f;
 
     //: Seconds between TCP connect attempts when the recorder is not listening.
     private const float ConnectRetryS = 1.0f;
 
+    //: How many threads encode JPEGs in parallel.
+    //:
+    //: The link is not the limit and never was: this headset negotiates USB 2.0
+    //: and still moves a measured 42.5 MB/s, while 60 fps of 1280x1280 q80 is
+    //: about 13.5 MB/s — under a third of it. The hand-pose stream is ~70 KB/s
+    //: and invisible next to either.
+    //:
+    //: The limit is CPU. One 1280x1280 encode costs ~33 ms on device, so a
+    //: single encoder thread tops out near 30 fps no matter how much bandwidth
+    //: is free. Two threads clear 60 fps with headroom; the XR2 Gen 2 has cores
+    //: to spare and the main thread is not one of them.
+    private const int EncoderThreads = 2;
+
+    //: Frames held back waiting for an earlier one to finish encoding. With
+    //: several encoders running, frame N+1 can finish before frame N — and a
+    //: stream whose sequence numbers arrive shuffled looks to the recorder
+    //: exactly like a stream that is dropping frames. Small because encode
+    //: times are near-identical, so the reordering window is one or two frames.
+    private const int ReorderWindow = 8;
+
     private TcpClient _tcp;
     private NetworkStream _stream;
-    private Thread _sender;
+    private Thread[] _senders = new Thread[0];
+    private readonly object _sendLock = new object();
+    private readonly System.Collections.Generic.Dictionary<uint, byte[]> _pendingFrames =
+        new System.Collections.Generic.Dictionary<uint, byte[]>();
+    private uint _nextSeqToSend;
     private readonly BlockingCollection<byte[]> _outbox =
         new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>());
     private readonly BlockingCollection<EncodeJob> _encodeQueue =
@@ -160,6 +185,7 @@ public class PassthroughStreamer : MonoBehaviour
     private volatile bool _running;
     private bool _permissionRequested;
     private float _nextStatsLog;
+    private float _nextIdleLog;
     private float _nextConnectAt;
     private bool _loggedFirstFrame;
 
@@ -230,6 +256,19 @@ public class PassthroughStreamer : MonoBehaviour
         if (!ShouldRun)
         {
             if (_running) StopStreaming();
+            // Say why nothing is happening. The first thing anyone does when
+            // no video arrives is grep the log for [PTS], and until now that
+            // printed nothing at all before Start was pressed — which looks
+            // exactly like a build that does not contain this file.
+            if (Time.unscaledTime >= _nextIdleLog)
+            {
+                _nextIdleLog = Time.unscaledTime + 10f;
+                var why = AppManager.Instance == null ? "no AppManager"
+                        : !AppManager.Instance.isStreaming
+                            ? "waiting for Start to be pressed in the headset"
+                            : "the Camera toggle is off (!cmd video on)";
+                UnityEngine.Debug.Log($"[PTS] idle: {why}. cam={CameraName}");
+            }
             return;
         }
 
@@ -601,8 +640,16 @@ public class PassthroughStreamer : MonoBehaviour
         UnityEngine.Debug.Log($"[PTS] connected to {ip}:{m_port}, " +
                               $"async readback={SystemInfo.supportsAsyncGPUReadback}, " +
                               $"flip={m_flipVertical}, {m_captureHz} Hz q={m_quality}");
-        _sender = new Thread(SenderLoop) { IsBackground = true, Name = "hts-video-sender" };
-        _sender.Start();
+        lock (_sendLock) { _pendingFrames.Clear(); _nextSeqToSend = _seq; }
+        _senders = new Thread[Mathf.Max(1, EncoderThreads)];
+        for (var i = 0; i < _senders.Length; i++)
+        {
+            _senders[i] = new Thread(SenderLoop)
+            {
+                IsBackground = true, Name = $"hts-video-encode-{i}"
+            };
+            _senders[i].Start();
+        }
         return true;
     }
 
@@ -638,8 +685,11 @@ public class PassthroughStreamer : MonoBehaviour
                     // path queued ready-made.
                     if (_outbox.TryTake(out var ready, 0))
                     {
-                        _stream.Write(ready, 0, ready.Length);
-                        FramesSent++;
+                        lock (_sendLock)
+                        {
+                            _stream.Write(ready, 0, ready.Length);
+                            FramesSent++;
+                        }
                     }
                     continue;
                 }
@@ -658,11 +708,12 @@ public class PassthroughStreamer : MonoBehaviour
                     ReturnBuffer(job.Pixels);
                 }
                 RecordEncodeMs(started);
-                if (jpeg == null || jpeg.Length == 0) { FramesDropped++; continue; }
 
-                var frame = BuildFrame(job.Stamp, jpeg);
-                _stream.Write(frame, 0, frame.Length);
-                FramesSent++;
+                // null means "this sequence number will never arrive" — the
+                // reorder buffer has to be told, or it waits for it forever.
+                if (jpeg == null || jpeg.Length == 0) FramesDropped++;
+                Deliver(job.Stamp.Seq, jpeg == null || jpeg.Length == 0
+                                       ? null : BuildFrame(job.Stamp, jpeg));
             }
         }
         catch (Exception ex)
@@ -670,6 +721,49 @@ public class PassthroughStreamer : MonoBehaviour
             LastError = "video send failed: " + ex.Message;
             UnityEngine.Debug.LogWarning("[PTS] " + LastError);
             _running = false;
+        }
+    }
+
+    /// <summary>Hand a finished frame to the socket, in sequence order.</summary>
+    /// <remarks>
+    /// Several encoders run at once, so frame N+1 routinely finishes before
+    /// frame N. Writing them as they finish would shuffle the sequence numbers,
+    /// and the recorder counts a sequence that skips as a *dropped frame* — so a
+    /// perfectly healthy stream would report itself as lossy.
+    ///
+    /// The lock does double duty: it guards the buffer and it serialises the
+    /// socket writes, which a single NetworkStream needs anyway.
+    ///
+    /// If the window fills, the oldest held frame is released even though its
+    /// predecessor never came. That predecessor was genuinely lost — dropped at
+    /// enqueue, or a failed encode — and blocking the live stream forever
+    /// waiting for it would turn one lost frame into a dead channel.
+    /// </remarks>
+    private void Deliver(uint seq, byte[] frame)
+    {
+        lock (_sendLock)
+        {
+            _pendingFrames[seq] = frame;
+
+            while (_pendingFrames.Count > 0)
+            {
+                if (!_pendingFrames.TryGetValue(_nextSeqToSend, out var next))
+                {
+                    if (_pendingFrames.Count <= ReorderWindow) break;
+                    // Give up on the missing one and resync to the oldest held.
+                    var oldest = uint.MaxValue;
+                    foreach (var key in _pendingFrames.Keys)
+                        if (key < oldest) oldest = key;
+                    _nextSeqToSend = oldest;
+                    continue;
+                }
+
+                _pendingFrames.Remove(_nextSeqToSend);
+                _nextSeqToSend++;
+                if (next == null) continue;             // known-lost, skip it
+                _stream.Write(next, 0, next.Length);
+                FramesSent++;
+            }
         }
     }
 
@@ -743,9 +837,11 @@ public class PassthroughStreamer : MonoBehaviour
     {
         if (_running) UnityEngine.Debug.Log("[PTS] stopping. " + StatusLine());
         _running = false;
-        var sender = _sender;
-        _sender = null;
-        if (sender != null && sender.IsAlive) sender.Join(500);
+        var senders = _senders;
+        _senders = new Thread[0];
+        foreach (var sender in senders)
+            if (sender != null && sender.IsAlive) sender.Join(500);
+        lock (_sendLock) _pendingFrames.Clear();
         while (_outbox.TryTake(out _)) { }
         while (_encodeQueue.TryTake(out var job)) ReturnBuffer(job.Pixels);
         CloseSocket();
@@ -871,7 +967,7 @@ public class PassthroughStreamer : MonoBehaviour
         return $"video {(ShouldRun ? "on" : "off")} cam={CameraName} sent={FramesSent} " +
                $"{SentHz:F1}/{m_captureHz:F0} Hz encode={EncodeMs:F1}ms " +
                $"app={AppHz:F0}Hz dropped={FramesDropped} stale={FramesSkippedStale} " +
-               $"q={_encodeQueue.Count}" +
+               $"q={_encodeQueue.Count}/{EncoderThreads}thr" +
                (string.IsNullOrEmpty(LastError) ? "" : $"\n{LastError}");
     }
 }

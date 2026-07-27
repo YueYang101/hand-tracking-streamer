@@ -44,12 +44,12 @@ public static class HtsBuild
     //: Passthrough capture size. See WireScene for why it is 1280x1280.
     private static readonly Vector2Int CameraResolution = new Vector2Int(1280, 1280);
 
-    //: Capture rate the build ships with. The camera runs at 60 Hz and
-    //: PassthroughStreamer allows up to that; 30 is the starting point because
-    //: EncodeToJPG runs on the main thread, which also serves hand tracking.
-    //: Raise it with `!cmd video fps=60` and watch the encode cost and drop
-    //: count the app now reports — no rebuild needed to find the ceiling.
-    private const float CaptureHz = 30f;
+    //: Capture rate the build ships with: the camera's own 60 Hz, now that the
+    //: encode runs on EncoderThreads workers instead of the main thread.
+    //: Whether the headset sustains it is for the headset to say — the app
+    //: reports achieved rate, encode cost and drop count, and `!cmd video
+    //: fps=30` backs off without a rebuild.
+    private const float CaptureHz = 60f;
 
     //: JPEG quality. 80 is visually clean and roughly halves 95's byte count.
     private const int CaptureQuality = 80;
