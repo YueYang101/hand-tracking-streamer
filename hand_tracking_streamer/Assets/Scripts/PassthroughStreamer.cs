@@ -75,6 +75,7 @@ using System.Threading;
 using Meta.XR;
 using UnityEngine;
 using UnityEngine.Android;
+using UnityEngine.Experimental.Rendering;   // GraphicsFormat
 using UnityEngine.Rendering;
 
 public class PassthroughStreamer : MonoBehaviour
@@ -145,6 +146,8 @@ public class PassthroughStreamer : MonoBehaviour
     private Thread _sender;
     private readonly BlockingCollection<byte[]> _outbox =
         new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>());
+    private readonly BlockingCollection<EncodeJob> _encodeQueue =
+        new BlockingCollection<EncodeJob>(new ConcurrentQueue<EncodeJob>());
 
     private Texture2D _scratch;      // CPU-side staging for the encode
     private byte[] _rowBuffer;       // one row, for the optional vertical flip
@@ -173,6 +176,14 @@ public class PassthroughStreamer : MonoBehaviour
 
     /// <summary>Frames actually sent per second, over the last window.</summary>
     public float SentHz { get; private set; }
+
+    /// <summary>The app's own frame rate — and therefore the hand-pose rate.</summary>
+    /// <remarks>
+    /// HandLandmarkStreamer writes a pose line from Update(), so whatever slows
+    /// Update() slows the pose stream by exactly as much. Reported here because
+    /// this component is the most likely thing to be slowing it.
+    /// </remarks>
+    public float AppHz { get; private set; }
 
     private int _sentAtWindow;
     private float _windowStart;
@@ -349,25 +360,31 @@ public class PassthroughStreamer : MonoBehaviour
             return;
         }
 
+        // Copy the pixels out and hand them to the sender thread. The copy is
+        // the ONLY main-thread work left in the video path — measured ~1 ms for
+        // 6.5 MB against the 33 ms the encode used to cost here.
+        //
+        // The NativeArray is only valid for the duration of this callback, so
+        // the copy is not optional; what is optional is where the JPEG gets
+        // made, and it must not be here. See SenderLoop.
         try
         {
-            EnsureScratch(stamp.Width, stamp.Height);
-            // Both AsyncGPUReadback and Texture2D raw data are laid out from
-            // the bottom-left, so this round-trip preserves orientation and
-            // EncodeToJPG produces an upright image.
-            _scratch.LoadRawTextureData(req.GetData<byte>());
-            _scratch.Apply(false);
-            if (m_flipVertical) FlipScratchRows();
+            var data = req.GetData<byte>();
+            var pixels = RentBuffer(data.Length);
+            data.CopyTo(pixels);
+            if (!Enqueue(new EncodeJob(stamp, pixels, data.Length)))
+            {
+                ReturnBuffer(pixels);
+                FramesDropped++;
+            }
         }
         catch (Exception ex)
         {
             Fail("readback copy failed: " + ex.Message);
-            return;
         }
-
-        EncodeAndQueue(stamp);
     }
 
+    /// <summary>Synchronous fallback path: encode on the main thread.</summary>
     private void EncodeAndQueue(FrameStamp stamp)
     {
         byte[] jpeg;
@@ -381,12 +398,7 @@ public class PassthroughStreamer : MonoBehaviour
             Fail("encode failed: " + ex.Message);
             return;
         }
-        // Rolling average rather than the last value: the encode cost varies
-        // with scene detail (a busy room compresses worse than a blank wall),
-        // and a single sample would make the number jump around too much to
-        // set a capture rate from.
-        var encodeMs = (float)((Stopwatch.GetTimestamp() - encodeStart) * TicksToNs) / 1e6f;
-        EncodeMs = EncodeMs <= 0f ? encodeMs : EncodeMs * 0.9f + encodeMs * 0.1f;
+        RecordEncodeMs(encodeStart);
         if (jpeg == null || jpeg.Length == 0)
         {
             Fail("encode produced no bytes");
@@ -579,13 +591,61 @@ public class PassthroughStreamer : MonoBehaviour
         return true;
     }
 
+    /// <summary>Encode and send, off the main thread. Where the 33 ms went.</summary>
+    /// <remarks>
+    /// Measured on device before this moved: EncodeToJPG of a 1280x1280 frame
+    /// cost **33 ms**, and it ran in the AsyncGPUReadback callback — which is a
+    /// main-thread callback. At the 16 fps the app was managing that is 540 ms
+    /// of every second, 54% of the main thread, spent making JPEGs.
+    ///
+    /// That is not a video problem, it is a *hand tracking* problem. The pose
+    /// stream is written from Update(), so the app's frame rate is the hand
+    /// rate: the headset reported 32 Hz against a nominal 70, and a simple model
+    /// (72 Hz budget minus the encode load) predicts 36 Hz. The video rate was
+    /// the visible symptom; the damage was to the stream this rig exists to
+    /// record.
+    ///
+    /// ImageConversion.EncodeArrayToJPG works on a plain managed array and
+    /// touches no Texture and no graphics device, which is what makes it safe
+    /// here — unlike Texture2D.EncodeToJPG, which does. If it ever throws on
+    /// this thread the catch below records it and the channel stops rather than
+    /// silently corrupting frames.
+    /// </remarks>
     private void SenderLoop()
     {
         try
         {
             while (_running)
             {
-                if (!_outbox.TryTake(out var frame, 250)) continue;
+                if (!_encodeQueue.TryTake(out var job, 250))
+                {
+                    // Nothing to encode; still drain any frame the fallback
+                    // path queued ready-made.
+                    if (_outbox.TryTake(out var ready, 0))
+                    {
+                        _stream.Write(ready, 0, ready.Length);
+                        FramesSent++;
+                    }
+                    continue;
+                }
+
+                var started = Stopwatch.GetTimestamp();
+                byte[] jpeg;
+                try
+                {
+                    if (m_flipVertical) FlipRows(job.Pixels, job.Stamp.Width, job.Stamp.Height);
+                    jpeg = ImageConversion.EncodeArrayToJPG(
+                        job.Pixels, GraphicsFormat.R8G8B8A8_SRGB,
+                        (uint)job.Stamp.Width, (uint)job.Stamp.Height, 0, m_quality);
+                }
+                finally
+                {
+                    ReturnBuffer(job.Pixels);
+                }
+                RecordEncodeMs(started);
+                if (jpeg == null || jpeg.Length == 0) { FramesDropped++; continue; }
+
+                var frame = BuildFrame(job.Stamp, jpeg);
                 _stream.Write(frame, 0, frame.Length);
                 FramesSent++;
             }
@@ -598,6 +658,72 @@ public class PassthroughStreamer : MonoBehaviour
         }
     }
 
+    // -----------------------------------------------------------------------
+    // encode queue + buffer pool
+    // -----------------------------------------------------------------------
+    private readonly struct EncodeJob
+    {
+        public readonly FrameStamp Stamp;
+        public readonly byte[] Pixels;
+        public readonly int Length;
+        public EncodeJob(FrameStamp stamp, byte[] pixels, int length)
+        {
+            Stamp = stamp; Pixels = pixels; Length = length;
+        }
+    }
+
+    /// <summary>Queue a job unless the encoder is already behind.</summary>
+    private bool Enqueue(EncodeJob job)
+    {
+        if (_encodeQueue.Count >= m_queueDepth) return false;
+        _encodeQueue.Add(job);
+        return true;
+    }
+
+    // A 1280x1280 RGBA frame is 6.5 MB. Allocating one per frame at 30 Hz is
+    // ~200 MB/s of garbage, which on a mobile GC costs more than it saves, so
+    // the buffers go back into a small free list instead.
+    private readonly ConcurrentBag<byte[]> _bufferPool = new ConcurrentBag<byte[]>();
+    private int _bufferBytes;
+
+    private byte[] RentBuffer(int length)
+    {
+        if (length != _bufferBytes)          // resolution changed; start over
+        {
+            while (_bufferPool.TryTake(out _)) { }
+            _bufferBytes = length;
+        }
+        return _bufferPool.TryTake(out var buffer) ? buffer : new byte[length];
+    }
+
+    private void ReturnBuffer(byte[] buffer)
+    {
+        if (buffer != null && buffer.Length == _bufferBytes && _bufferPool.Count < 4)
+            _bufferPool.Add(buffer);
+    }
+
+    private void RecordEncodeMs(long startTicks)
+    {
+        // Rolling average rather than the last value: the encode cost varies
+        // with scene detail (a busy room compresses worse than a blank wall),
+        // and a single sample would jump around too much to set a rate from.
+        var ms = (float)((Stopwatch.GetTimestamp() - startTicks) * TicksToNs) / 1e6f;
+        EncodeMs = EncodeMs <= 0f ? ms : EncodeMs * 0.9f + ms * 0.1f;
+    }
+
+    /// <summary>Reverse row order in a raw RGBA buffer, in place.</summary>
+    private static void FlipRows(byte[] pixels, int width, int height)
+    {
+        var stride = width * 4;
+        var scratch = new byte[stride];
+        for (int top = 0, bottom = height - 1; top < bottom; top++, bottom--)
+        {
+            Buffer.BlockCopy(pixels, top * stride, scratch, 0, stride);
+            Buffer.BlockCopy(pixels, bottom * stride, pixels, top * stride, stride);
+            Buffer.BlockCopy(scratch, 0, pixels, bottom * stride, stride);
+        }
+    }
+
     public void StopStreaming()
     {
         if (_running) UnityEngine.Debug.Log("[PTS] stopping. " + StatusLine());
@@ -606,6 +732,7 @@ public class PassthroughStreamer : MonoBehaviour
         _sender = null;
         if (sender != null && sender.IsAlive) sender.Join(500);
         while (_outbox.TryTake(out _)) { }
+        while (_encodeQueue.TryTake(out var job)) ReturnBuffer(job.Pixels);
         CloseSocket();
     }
 
@@ -636,6 +763,12 @@ public class PassthroughStreamer : MonoBehaviour
     private void LogStatsPeriodically()
     {
         var now = Time.unscaledTime;
+        var dt = Time.unscaledDeltaTime;
+        if (dt > 0f)
+        {
+            var hz = 1f / dt;
+            AppHz = AppHz <= 0f ? hz : AppHz * 0.95f + hz * 0.05f;
+        }
         if (_windowStart <= 0f) { _windowStart = now; _sentAtWindow = FramesSent; }
         var window = now - _windowStart;
         if (window >= 1f)
@@ -678,9 +811,13 @@ public class PassthroughStreamer : MonoBehaviour
 
     public string StatusLine()
     {
+        // app= is the number that matters most and is easiest to forget: the
+        // hand pose is written from Update(), so the app's frame rate IS the
+        // hand rate. If it sags when video is on, video is the cause.
         return $"video {(ShouldRun ? "on" : "off")} sent={FramesSent} " +
                $"{SentHz:F1}/{m_captureHz:F0} Hz encode={EncodeMs:F1}ms " +
-               $"dropped={FramesDropped} stale={FramesSkippedStale} q={_outbox.Count}" +
+               $"app={AppHz:F0}Hz dropped={FramesDropped} stale={FramesSkippedStale} " +
+               $"q={_encodeQueue.Count}" +
                (string.IsNullOrEmpty(LastError) ? "" : $"\n{LastError}");
     }
 }
