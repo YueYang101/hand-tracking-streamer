@@ -88,8 +88,9 @@ public class PassthroughStreamer : MonoBehaviour
     [SerializeField] private int m_port = 8001;
 
     [Header("Capture")]
-    [Tooltip("Frames per second to encode and send. 10 is plenty for tag work.")]
-    [Range(1f, 30f)][SerializeField] private float m_captureHz = 10f;
+    [Tooltip("Frames per second to encode and send. The camera itself runs at " +
+             "60 Hz; what limits this is the JPEG encode on the main thread.")]
+    [Range(1f, MaxCaptureHz)][SerializeField] private float m_captureHz = 30f;
 
     [Tooltip("JPEG quality. 80 is visually clean and roughly halves 95's size.")]
     [Range(40, 100)][SerializeField] private int m_quality = 80;
@@ -124,6 +125,21 @@ public class PassthroughStreamer : MonoBehaviour
     //: without letting a slow frame queue up a backlog of stale images.
     private const int MaxPendingReadbacks = 2;
 
+    //: Ceiling on the capture rate. 60 because that is the camera's own rate
+    //: (Meta documents "data rate 60 Hz", and this headset's Camera2 minimum
+    //: frame duration reads 16 666 666 ns), so asking for more cannot produce
+    //: more — it would only re-send frames the staleness check already rejects.
+    //:
+    //: Reaching 60 is a different question from being allowed to ask for it.
+    //: The readback is asynchronous and nearly free on the main thread, but
+    //: EncodeToJPG is not, and it runs there. At 1280x1280 the encode is the
+    //: budget: 60 Hz leaves 16.7 ms per frame for the encode *and* everything
+    //: else the app does, including the hand tracking this rig actually exists
+    //: to record. StatusLine() reports the measured encode cost and the
+    //: achieved rate so the ceiling is a number rather than a guess — raise
+    //: m_captureHz until FramesDropped starts climbing, then back off.
+    private const float MaxCaptureHz = 60f;
+
     private TcpClient _tcp;
     private NetworkStream _stream;
     private Thread _sender;
@@ -146,6 +162,20 @@ public class PassthroughStreamer : MonoBehaviour
     public int FramesDropped { get; private set; }
     public int FramesSkippedStale { get; private set; }
     public string LastError { get; private set; } = "";
+
+    /// <summary>Rolling mean JPEG encode cost, milliseconds on the main thread.</summary>
+    /// <remarks>
+    /// The number that decides the achievable capture rate, so it is measured
+    /// rather than assumed. Anything approaching the frame budget is being paid
+    /// out of the app's own frame time — and therefore out of hand tracking.
+    /// </remarks>
+    public float EncodeMs { get; private set; }
+
+    /// <summary>Frames actually sent per second, over the last window.</summary>
+    public float SentHz { get; private set; }
+
+    private int _sentAtWindow;
+    private float _windowStart;
 
     /// <summary>Everything the header needs, sampled when the readback starts.</summary>
     /// <remarks>
@@ -341,6 +371,7 @@ public class PassthroughStreamer : MonoBehaviour
     private void EncodeAndQueue(FrameStamp stamp)
     {
         byte[] jpeg;
+        var encodeStart = Stopwatch.GetTimestamp();
         try
         {
             jpeg = _scratch.EncodeToJPG(m_quality);
@@ -350,6 +381,12 @@ public class PassthroughStreamer : MonoBehaviour
             Fail("encode failed: " + ex.Message);
             return;
         }
+        // Rolling average rather than the last value: the encode cost varies
+        // with scene detail (a busy room compresses worse than a blank wall),
+        // and a single sample would make the number jump around too much to
+        // set a capture rate from.
+        var encodeMs = (float)((Stopwatch.GetTimestamp() - encodeStart) * TicksToNs) / 1e6f;
+        EncodeMs = EncodeMs <= 0f ? encodeMs : EncodeMs * 0.9f + encodeMs * 0.1f;
         if (jpeg == null || jpeg.Length == 0)
         {
             Fail("encode produced no bytes");
@@ -598,8 +635,17 @@ public class PassthroughStreamer : MonoBehaviour
 
     private void LogStatsPeriodically()
     {
-        if (Time.unscaledTime < _nextStatsLog) return;
-        _nextStatsLog = Time.unscaledTime + 5f;
+        var now = Time.unscaledTime;
+        if (_windowStart <= 0f) { _windowStart = now; _sentAtWindow = FramesSent; }
+        var window = now - _windowStart;
+        if (window >= 1f)
+        {
+            SentHz = (FramesSent - _sentAtWindow) / window;
+            _windowStart = now;
+            _sentAtWindow = FramesSent;
+        }
+        if (now < _nextStatsLog) return;
+        _nextStatsLog = now + 5f;
         UnityEngine.Debug.Log("[PTS] " + StatusLine());
     }
 
@@ -609,7 +655,7 @@ public class PassthroughStreamer : MonoBehaviour
     /// <summary>`!cmd video res=1280x1280 fps=10 quality=80`</summary>
     public void Configure(int width, int height, float fps, int quality)
     {
-        if (fps > 0) m_captureHz = Mathf.Clamp(fps, 1f, 30f);
+        if (fps > 0) m_captureHz = Mathf.Clamp(fps, 1f, MaxCaptureHz);
         if (quality > 0) m_quality = Mathf.Clamp(quality, 40, 100);
         if (width > 0 && height > 0 && m_cameraAccess != null)
         {
@@ -633,6 +679,7 @@ public class PassthroughStreamer : MonoBehaviour
     public string StatusLine()
     {
         return $"video {(ShouldRun ? "on" : "off")} sent={FramesSent} " +
+               $"{SentHz:F1}/{m_captureHz:F0} Hz encode={EncodeMs:F1}ms " +
                $"dropped={FramesDropped} stale={FramesSkippedStale} q={_outbox.Count}" +
                (string.IsNullOrEmpty(LastError) ? "" : $"\n{LastError}");
     }

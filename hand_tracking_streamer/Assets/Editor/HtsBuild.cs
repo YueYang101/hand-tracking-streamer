@@ -44,6 +44,38 @@ public static class HtsBuild
     //: Passthrough capture size. See WireScene for why it is 1280x1280.
     private static readonly Vector2Int CameraResolution = new Vector2Int(1280, 1280);
 
+    //: Capture rate the build ships with. The camera runs at 60 Hz and
+    //: PassthroughStreamer allows up to that; 30 is the starting point because
+    //: EncodeToJPG runs on the main thread, which also serves hand tracking.
+    //: Raise it with `!cmd video fps=60` and watch the encode cost and drop
+    //: count the app now reports — no rebuild needed to find the ceiling.
+    private const float CaptureHz = 30f;
+
+    //: JPEG quality. 80 is visually clean and roughly halves 95's byte count.
+    private const int CaptureQuality = 80;
+
+    /// <summary>Set a serialized float, reporting whether it changed.</summary>
+    private static bool SetFloat(SerializedObject so, string path, float value)
+    {
+        var p = so.FindProperty(path);
+        if (p == null) throw new Exception($"PassthroughStreamer has no {path} field");
+        if (Mathf.Approximately(p.floatValue, value)) return false;
+        Log($"set {path} {p.floatValue} -> {value}");
+        p.floatValue = value;
+        return true;
+    }
+
+    /// <summary>Set a serialized int, reporting whether it changed.</summary>
+    private static bool SetInt(SerializedObject so, string path, int value)
+    {
+        var p = so.FindProperty(path);
+        if (p == null) throw new Exception($"PassthroughStreamer has no {path} field");
+        if (p.intValue == value) return false;
+        Log($"set {path} {p.intValue} -> {value}");
+        p.intValue = value;
+        return true;
+    }
+
     // -----------------------------------------------------------------------
     // scene wiring
     // -----------------------------------------------------------------------
@@ -127,10 +159,22 @@ public static class HtsBuild
         if (prop.objectReferenceValue != camera)
         {
             prop.objectReferenceValue = camera;
-            so.ApplyModifiedPropertiesWithoutUndo();
             Log("wired PassthroughStreamer.m_cameraAccess");
             changed = true;
         }
+
+        // --- and the capture settings ---------------------------------------
+        // Serialized fields shadow their C# initialisers forever: the scene was
+        // saved when the default was 10 Hz, so raising the default in
+        // PassthroughStreamer.cs changed nothing at all on device. That cost a
+        // whole build cycle to notice, because the code and the running app
+        // disagreed and only the app was right.
+        //
+        // Anything the build is supposed to guarantee therefore has to be
+        // asserted here, not merely defaulted in the component.
+        if (SetFloat(so, "m_captureHz", CaptureHz)) changed = true;
+        if (SetInt(so, "m_quality", CaptureQuality)) changed = true;
+        so.ApplyModifiedPropertiesWithoutUndo();
 
         if (changed)
         {
@@ -233,8 +277,81 @@ public static class HtsBuild
     /// <summary>WireScene then BuildApk, for a single headless invocation.</summary>
     public static void WireAndBuild()
     {
+        PurgeCloudDuplicates();
         WireScene();
         BuildApk();
+    }
+
+    /// <summary>Delete "name 2.ext" copies iCloud Drive leaves in Library/.</summary>
+    /// <remarks>
+    /// This project lives under ~/Desktop, which macOS syncs to iCloud Drive by
+    /// default. When iCloud sees a file change twice before it can reconcile,
+    /// it keeps both and names the second one "whatever 2.ext". A build rewrites
+    /// thousands of files inside Library/ in seconds, so it produces these
+    /// constantly — 1054 of them were found in one sweep on 2026-07-27.
+    ///
+    /// They break the build twice over, and neither failure names its cause:
+    ///
+    ///   * Gradle rejects them as resources, because an Android resource name
+    ///     may contain only a-z, 0-9 and _ — the space is illegal:
+    ///       "network_sec_config 2.xml: ' ' is not a valid file-based resource
+    ///        name character"
+    ///   * IL2CPP fails with the famously unhelpful "IL2CPP error (no further
+    ///     information about what managed code was being converted is
+    ///     available)" when duplicate .pdb/.json copies land beside the
+    ///     assemblies in Il2CppBackup/Managed/.
+    ///
+    /// Everything under Library/ is generated, so deleting these is safe; the
+    /// real fix is to move the checkout somewhere unsynced, which is why
+    /// this logs loudly rather than cleaning up in silence.
+    /// </remarks>
+    private static void PurgeCloudDuplicates()
+    {
+        var root = Path.Combine(Directory.GetCurrentDirectory(), "Library");
+        if (!Directory.Exists(root)) return;
+
+        var doomed = Directory.EnumerateFiles(root, "* *", SearchOption.AllDirectories)
+            .Where(IsCloudDuplicate)
+            .ToList();
+        if (doomed.Count == 0) return;
+
+        var failed = 0;
+        foreach (var path in doomed)
+        {
+            try { File.Delete(path); }
+            catch (Exception) { failed++; }
+        }
+        Log($"removed {doomed.Count - failed} iCloud duplicate file(s) from Library/ " +
+            $"(e.g. {Path.GetFileName(doomed[0])}). This project is on a synced " +
+            $"folder; move it off ~/Desktop to stop this recurring.");
+        if (failed > 0) Log($"  ...{failed} could not be deleted");
+    }
+
+    /// <summary>True only for a real iCloud copy: "foo 2.pdb" beside "foo.pdb".</summary>
+    /// <remarks>
+    /// The obvious test — "ends with a space and digits" — is too greedy, and
+    /// this caught it doing damage: it deleted a Unity package sample called
+    /// "Unity Animated Genart 2020.webm", where 2020 is a year, not a copy
+    /// index. Harmless there because PackageCache is re-resolved, but the same
+    /// rule would happily eat a real file elsewhere.
+    ///
+    /// So two conditions instead, both required:
+    ///   * the suffix is a small counter (iCloud numbers copies 2, 3, 4 …), and
+    ///   * **the original exists next to it**, which is what actually makes it
+    ///     a duplicate rather than a file whose name merely ends in a number.
+    /// </remarks>
+    private static bool IsCloudDuplicate(string path)
+    {
+        var name = Path.GetFileNameWithoutExtension(path);
+        var space = name.LastIndexOf(' ');
+        if (space <= 0 || space == name.Length - 1) return false;
+
+        var suffix = name.Substring(space + 1);
+        if (!int.TryParse(suffix, out var index) || index < 2 || index > 50) return false;
+        if (suffix.Length > 1 && suffix[0] == '0') return false;      // "foo 02"
+
+        var original = name.Substring(0, space) + Path.GetExtension(path);
+        return File.Exists(Path.Combine(Path.GetDirectoryName(path) ?? "", original));
     }
 
     // -----------------------------------------------------------------------
