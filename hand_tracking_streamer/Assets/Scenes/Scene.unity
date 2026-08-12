@@ -14168,10 +14168,10 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   simulationRoot: {fileID: 1009708017}
   manifest: {fileID: 4900000, guid: 06ffe1481a142472a89a3216617cb873, type: 3}
-  expectedSchemaVersion: 1
+  expectedSchemaVersion: 2
   calibrateOnFirstPacket: 1
   alignToWristOnEngage: 1
-  wristBody: BodyVisual_hand_base_link
+  maxAlignTiltDeg: 5
 --- !u!114 &1381897506
 MonoBehaviour:
   m_ObjectHideFlags: 0
