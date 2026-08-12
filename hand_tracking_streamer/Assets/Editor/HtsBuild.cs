@@ -23,6 +23,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Meta.XR;
 using UnityEditor;
 using UnityEditor.Build;              // NamedBuildTarget
@@ -233,6 +234,210 @@ public static class HtsBuild
         // falls back to passthroughDefault (true) when no toggle is assigned, so
         // the camera runs regardless, and the PC can still switch it with
         // `!cmd video on|off`.
+    }
+
+    // -----------------------------------------------------------------------
+    // the MuJoCo downlink
+    // -----------------------------------------------------------------------
+    private const string SimRootName = "SimulationRoot";
+    private const string SimLinkName = "SimStateLink";
+    private const string TriadName = "AxisTriad";
+    private const string ManifestAssetPath = "Assets/Resources/sim_manifest.json";
+
+    /// <summary>
+    /// Add the downlink: a world root, the receiver/applier pair, a permanent
+    /// axis triad, and a placeholder for each body the manifest names.
+    /// Idempotent — safe to re-run.
+    /// </summary>
+    /// <remarks>
+    /// Scripted for the same reason WireScene is, plus one specific to this
+    /// half: the most important thing here is *where SimulationRoot goes*, and
+    /// getting it wrong is invisible. Parented under the camera the simulated
+    /// world becomes a HUD — no motion parallax, and leaning in pushes the
+    /// table away, which is exactly the depth cue this whole VR front end
+    /// exists to provide. SimulationRootController.Awake refuses to run in that
+    /// case, but never creating it wrongly is better than catching it.
+    /// </remarks>
+    public static void WireVrScene()
+    {
+        var scene = EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+        var changed = false;
+
+        // --- the world root ---------------------------------------------------
+        var root = GameObject.Find(SimRootName);
+        if (root == null)
+        {
+            root = new GameObject(SimRootName);
+            SceneManager.MoveGameObjectToScene(root, scene);
+            Log($"created '{SimRootName}' at the scene root");
+            changed = true;
+        }
+        if (root.transform.parent != null)
+        {
+            root.transform.SetParent(null, true);
+            Log($"moved '{SimRootName}' back to the scene root");
+            changed = true;
+        }
+
+        var rootCtl = root.GetComponent<SimulationRootController>();
+        if (rootCtl == null)
+        {
+            rootCtl = root.AddComponent<SimulationRootController>();
+            Log("added SimulationRootController");
+            changed = true;
+        }
+        var mainCamera = Camera.main;
+        if (mainCamera == null)
+        {
+            Log("WARNING: no Camera.main; seated calibration will have no head to read");
+        }
+        else if (rootCtl.head != mainCamera.transform)
+        {
+            rootCtl.head = mainCamera.transform;
+            Log($"wired SimulationRootController.head -> '{mainCamera.name}'");
+            changed = true;
+        }
+
+        if (EnsureTriad(root.transform, scene)) changed = true;
+
+        // --- receiver + applier ------------------------------------------------
+        var link = GameObject.Find(SimLinkName);
+        if (link == null)
+        {
+            link = new GameObject(SimLinkName);
+            SceneManager.MoveGameObjectToScene(link, scene);
+            Log($"created '{SimLinkName}'");
+            changed = true;
+        }
+        if (link.GetComponent<SimStateReceiver>() == null)
+        {
+            link.AddComponent<SimStateReceiver>();
+            Log("added SimStateReceiver");
+            changed = true;
+        }
+        var applier = link.GetComponent<SimStateApplier>();
+        if (applier == null)
+        {
+            applier = link.AddComponent<SimStateApplier>();
+            Log("added SimStateApplier");
+            changed = true;
+        }
+        if (applier.simulationRoot != root.transform)
+        {
+            applier.simulationRoot = root.transform;
+            Log("wired SimStateApplier.simulationRoot");
+            changed = true;
+        }
+
+        // --- the manifest, and a placeholder per body ---------------------------
+        var manifest = AssetDatabase.LoadAssetAtPath<TextAsset>(ManifestAssetPath);
+        if (manifest == null)
+        {
+            Log($"WARNING: no manifest at {ManifestAssetPath}. Generate one with\n"
+              + "         python3 sim/l20_teleop.py --vr-stream --vr-manifest "
+              + "<path>/sim_manifest.json\n"
+              + "         drop it there, and re-run. Nothing will move until then.");
+        }
+        else
+        {
+            if (applier.manifest != manifest)
+            {
+                applier.manifest = manifest;
+                Log("wired SimStateApplier.manifest");
+                changed = true;
+            }
+            if (EnsureBodyPlaceholders(manifest, root.transform, scene)) changed = true;
+        }
+
+        if (changed)
+        {
+            EditorUtility.SetDirty(rootCtl);
+            EditorUtility.SetDirty(applier);
+            EditorSceneManager.MarkSceneDirty(scene);
+            EditorSceneManager.SaveScene(scene);
+            Log("scene saved");
+        }
+        else
+        {
+            Log("VR scene already wired; nothing to do");
+        }
+    }
+
+    /// <summary>Three coloured bars of *different lengths* along +x, +y, +z.</summary>
+    /// <remarks>
+    /// Different lengths as well as different colours, because the check this
+    /// exists for is usually made in peripheral vision or on a screenshot, and
+    /// "which of these three identical sticks is the green one" is a much worse
+    /// question than "which is longest". X red long, Y green medium, Z blue
+    /// short, as the project plan §5.2 specifies.
+    /// </remarks>
+    private static bool EnsureTriad(Transform parent, Scene scene)
+    {
+        if (parent.Find(TriadName) != null) return false;
+
+        var triad = new GameObject(TriadName);
+        SceneManager.MoveGameObjectToScene(triad, scene);
+        triad.transform.SetParent(parent, false);
+
+        var axes = new (Vector3 dir, Color colour, float length, string name)[]
+        {
+            (Vector3.right,   Color.red,   0.30f, "X_red_long"),
+            (Vector3.up,      Color.green, 0.20f, "Y_green_medium"),
+            (Vector3.forward, Color.blue,  0.10f, "Z_blue_short"),
+        };
+        foreach (var axis in axes)
+        {
+            var bar = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            SceneManager.MoveGameObjectToScene(bar, scene);
+            bar.name = axis.name;
+            bar.transform.SetParent(triad.transform, false);
+            bar.transform.localScale =
+                axis.dir * axis.length + (Vector3.one - axis.dir) * 0.01f;
+            bar.transform.localPosition = axis.dir * (axis.length * 0.5f);
+            // Colliders on a debug marker are pure cost: nothing in this app uses
+            // Unity physics, and MuJoCo decides every contact there is.
+            UnityEngine.Object.DestroyImmediate(bar.GetComponent<Collider>());
+            var mat = new Material(Shader.Find("Universal Render Pipeline/Unlit"))
+            {
+                color = axis.colour,
+            };
+            bar.GetComponent<MeshRenderer>().sharedMaterial = mat;
+        }
+        Log("created the axis triad (X red long, Y green medium, Z blue short)");
+        return true;
+    }
+
+    /// <summary>One placeholder cube per manifest body, so something moves.</summary>
+    /// <remarks>
+    /// Placeholders, not the real meshes, and that is Stage 3's whole point:
+    /// prove the wire and the coordinates first. The L20's 22 visual meshes are
+    /// **377,724 triangles** against a Quest 3 whole-frame budget of ~250-500k,
+    /// so importing them before the axes are confirmed means debugging the
+    /// transport and the render budget at the same time. Stage 4 replaces these
+    /// — and can, because the object names come from the manifest either way.
+    /// </remarks>
+    private static bool EnsureBodyPlaceholders(TextAsset manifest, Transform parent,
+                                               Scene scene)
+    {
+        var changed = false;
+        // Deliberately not a JSON library: the editor assembly should not gain a
+        // dependency to read one field, and the shape is fixed by
+        // sim/vr_link.py's SceneManifest.
+        foreach (Match m in Regex.Matches(manifest.text,
+                                          "\"unity_object\"\\s*:\\s*\"([^\"]+)\""))
+        {
+            string name = m.Groups[1].Value;
+            if (parent.Find(name) != null) continue;
+            var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            SceneManager.MoveGameObjectToScene(go, scene);
+            go.name = name;
+            go.transform.SetParent(parent, false);
+            go.transform.localScale = Vector3.one * 0.05f;
+            UnityEngine.Object.DestroyImmediate(go.GetComponent<Collider>());
+            Log($"created placeholder '{name}'");
+            changed = true;
+        }
+        return changed;
     }
 
     // -----------------------------------------------------------------------

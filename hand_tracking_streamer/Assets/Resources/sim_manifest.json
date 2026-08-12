@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "wire_quaternion": "xyzw",
+  "position_unit": "meter",
+  "frame": "unity_left",
+  "bodies": [
+    {
+      "id": 0,
+      "mujoco_body": "hand_base_link",
+      "unity_object": "BodyVisual_hand_base_link"
+    },
+    {
+      "id": 1,
+      "mujoco_body": "thumb_metacarpals_base1",
+      "unity_object": "BodyVisual_thumb_metacarpals_base1"
+    },
+    {
+      "id": 2,
+      "mujoco_body": "thumb_metacarpals_base2",
+      "unity_object": "BodyVisual_thumb_metacarpals_base2"
+    },
+    {
+      "id": 3,
+      "mujoco_body": "thumb_metacarpals",
+      "unity_object": "BodyVisual_thumb_metacarpals"
+    },
+    {
+      "id": 4,
+      "mujoco_body": "thumb_proximal",
+      "unity_object": "BodyVisual_thumb_proximal"
+    },
+    {
+      "id": 5,
+      "mujoco_body": "thumb_distal",
+      "unity_object": "BodyVisual_thumb_distal"
+    },
+    {
+      "id": 6,
+      "mujoco_body": "index_metacarpals",
+      "unity_object": "BodyVisual_index_metacarpals"
+    },
+    {
+      "id": 7,
+      "mujoco_body": "index_proximal",
+      "unity_object": "BodyVisual_index_proximal"
+    },
+    {
+      "id": 8,
+      "mujoco_body": "index_middle",
+      "unity_object": "BodyVisual_index_middle"
+    },
+    {
+      "id": 9,
+      "mujoco_body": "index_distal",
+      "unity_object": "BodyVisual_index_distal"
+    },
+    {
+      "id": 10,
+      "mujoco_body": "middle_metacarpals",
+      "unity_object": "BodyVisual_middle_metacarpals"
+    },
+    {
+      "id": 11,
+      "mujoco_body": "middle_proximal",
+      "unity_object": "BodyVisual_middle_proximal"
+    },
+    {
+      "id": 12,
+      "mujoco_body": "middle_middle",
+      "unity_object": "BodyVisual_middle_middle"
+    },
+    {
+      "id": 13,
+      "mujoco_body": "middle_distal",
+      "unity_object": "BodyVisual_middle_distal"
+    },
+    {
+      "id": 14,
+      "mujoco_body": "ring_metacarpals",
+      "unity_object": "BodyVisual_ring_metacarpals"
+    },
+    {
+      "id": 15,
+      "mujoco_body": "ring_proximal",
+      "unity_object": "BodyVisual_ring_proximal"
+    },
+    {
+      "id": 16,
+      "mujoco_body": "ring_middle",
+      "unity_object": "BodyVisual_ring_middle"
+    },
+    {
+      "id": 17,
+      "mujoco_body": "ring_distal",
+      "unity_object": "BodyVisual_ring_distal"
+    },
+    {
+      "id": 18,
+      "mujoco_body": "pinky_metacarpals",
+      "unity_object": "BodyVisual_pinky_metacarpals"
+    },
+    {
+      "id": 19,
+      "mujoco_body": "pinky_proximal",
+      "unity_object": "BodyVisual_pinky_proximal"
+    },
+    {
+      "id": 20,
+      "mujoco_body": "pinky_middle",
+      "unity_object": "BodyVisual_pinky_middle"
+    },
+    {
+      "id": 21,
+      "mujoco_body": "pinky_distal",
+      "unity_object": "BodyVisual_pinky_distal"
+    },
+    {
+      "id": 22,
+      "mujoco_body": "wrist_target",
+      "unity_object": "BodyVisual_wrist_target"
+    },
+    {
+      "id": 23,
+      "mujoco_body": "can",
+      "unity_object": "BodyVisual_can"
+    }
+  ]
+}
