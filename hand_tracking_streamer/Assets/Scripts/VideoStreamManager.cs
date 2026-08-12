@@ -358,10 +358,26 @@ public class VideoStreamManager : MonoBehaviour
             await StopVideoSession("fatal_error");
         }
 
-        if (AppManager.Instance != null && AppManager.Instance.isStreaming)
-        {
-            AppManager.Instance.HandleDisconnection($"Video failure: {reason}");
-        }
+        // An optional plane does not get to take down a required stream.
+        //
+        // HandleDisconnection is the handler for a dead *telemetry* socket and
+        // it sets isStreaming = false, so calling it here tore down the hand
+        // stream whenever the host→Quest video plane failed — and it always
+        // fails, because nothing in prosthetic_hand_control serves the
+        // signaling port 8765. With autoStartStreaming on that is a loop:
+        // start, send real frames, fail here, disconnect, retry 3 s later.
+        // From the PC it looks like a headset streaming in ~1 s bursts at 2 Hz
+        // with sockets piling up, and nothing anywhere mentions video.
+        //
+        // Hiding the canvas is this method's job now: the failure leaves
+        // videoStreamToggle on, so ApplyVideoCanvasVisibility would put the
+        // failed panel back in the wearer's view and leave it there.
+        //
+        // See quest/app_patches/PATCHES.md §2d — this is the load-bearing half
+        // of that fix; swallowing StartVideoSession's false return in
+        // AppManager alone does NOT break the loop, because the teardown
+        // happens here before that return is ever seen by the caller.
+        SetVideoUiVisible(false);
     }
 
     private void EnqueueMainThread(Action action)

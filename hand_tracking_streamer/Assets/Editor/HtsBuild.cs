@@ -328,6 +328,19 @@ public static class HtsBuild
             Log("wired SimStateApplier.simulationRoot");
             changed = true;
         }
+        // Forced, not defaulted. Once a component has been in a saved scene its
+        // serialized value wins over the C# field initializer forever — so
+        // bumping the wire schema in code and rebuilding would ship an APK that
+        // still refuses the new packets, with the scene file the only place
+        // saying why. Written on every build, so the compiled constant is the
+        // single source of truth.
+        if (applier.expectedSchemaVersion != SimStateApplier.WireSchemaVersion)
+        {
+            Log($"SimStateApplier.expectedSchemaVersion {applier.expectedSchemaVersion}"
+              + $" -> {SimStateApplier.WireSchemaVersion} (the scene file was stale)");
+            applier.expectedSchemaVersion = SimStateApplier.WireSchemaVersion;
+            changed = true;
+        }
 
         // --- the manifest, and a placeholder per body ---------------------------
         var manifest = AssetDatabase.LoadAssetAtPath<TextAsset>(ManifestAssetPath);
@@ -347,6 +360,16 @@ public static class HtsBuild
                 changed = true;
             }
             if (EnsureBodyPlaceholders(manifest, root.transform, scene)) changed = true;
+            if (ApplyL20Meshes(root.transform)) changed = true;
+        }
+
+        // --- immersive VR, not passthrough -------------------------------------
+        var immersive = FindComponentInScene<ImmersiveMode>(scene);
+        if (immersive == null)
+        {
+            immersive = link.AddComponent<ImmersiveMode>();
+            Log("added ImmersiveMode (starts opaque; `!cmd passthrough on` for MR)");
+            changed = true;
         }
 
         if (changed)
@@ -440,6 +463,218 @@ public static class HtsBuild
         return changed;
     }
 
+    private const string MeshDir = "Assets/L20Meshes";
+
+    /// <summary>Put the real L20 meshes on the body objects, replacing the cubes.</summary>
+    /// <remarks>
+    /// Built here from a plain float/int blob rather than imported as a model,
+    /// and that is the point. Unity's model importer applies its own
+    /// right-to-left-handed conversion, and the failure mode when it disagrees
+    /// with ours is a hand that is *subtly mirrored* — visually plausible, and
+    /// not noticed until a thumb opposes the wrong way. The same class of bug
+    /// as the tracking basis, which cost a session.
+    ///
+    /// So `sim/export_l20_meshes.py` converts the vertices next to the
+    /// transform that is already tested, bakes in each geom's local offset,
+    /// reverses the winding for the handedness flip, and writes them raw.
+    /// Nothing here interprets a convention; it copies numbers into a Mesh.
+    /// </remarks>
+    private static bool ApplyL20Meshes(Transform parent)
+    {
+        var indexPath = $"{MeshDir}/l20_meshes.json";
+        var index = AssetDatabase.LoadAssetAtPath<TextAsset>(indexPath);
+        if (index == null)
+        {
+            Log($"no {indexPath}; bodies keep their placeholder cubes. Generate it "
+              + "with `python3 sim/export_l20_meshes.py --out <project>/Assets/L20Meshes`");
+            return false;
+        }
+
+        var changed = false;
+        Newtonsoft.Json.Linq.JObject root;
+        try
+        {
+            root = Newtonsoft.Json.Linq.JObject.Parse(index.text);
+        }
+        catch (Exception ex)
+        {
+            Log($"WARNING: {indexPath} will not parse: {ex.Message}");
+            return false;
+        }
+
+        // --- the hand's links, onto the objects the manifest already made ----
+        foreach (var entry in root["meshes"] ?? new Newtonsoft.Json.Linq.JArray())
+        {
+            var objectName = (string)entry["unity_object"];
+            var fileName = (string)entry["file"];
+            var target = parent.Find(objectName);
+            if (target == null)
+            {
+                Log($"WARNING: {objectName} named by the mesh index is not in the scene");
+                continue;
+            }
+            var mesh = LoadOrBuildMesh(fileName, objectName, ref changed);
+            if (mesh == null) continue;
+
+            var filter = target.GetComponent<MeshFilter>();
+            if (filter == null) filter = target.gameObject.AddComponent<MeshFilter>();
+            if (filter.sharedMesh != mesh)
+            {
+                filter.sharedMesh = mesh;
+                // The placeholder was a 5 cm cube; the mesh is already in metres.
+                target.localScale = Vector3.one;
+                changed = true;
+            }
+        }
+
+        // --- the world: table, floor, target zone ----------------------------
+        // These are geoms on MuJoCo's *worldbody*, not bodies, which is why the
+        // first version of the downlink left them out and the operator got a
+        // hand floating in the void with nothing to rest on. They never move,
+        // so they are built once here instead of costing wire every frame.
+        foreach (var entry in root["statics"] ?? new Newtonsoft.Json.Linq.JArray())
+        {
+            var objectName = (string)entry["unity_object"];
+            var fileName = (string)entry["file"];
+            var mesh = LoadOrBuildMesh(fileName, objectName, ref changed);
+            if (mesh == null) continue;
+
+            var target = parent.Find(objectName);
+            if (target == null)
+            {
+                var go = new GameObject(objectName);
+                SceneManager.MoveGameObjectToScene(go, parent.gameObject.scene);
+                go.transform.SetParent(parent, false);
+                target = go.transform;
+                Log($"created {objectName}");
+                changed = true;
+            }
+            var filter = target.GetComponent<MeshFilter>();
+            if (filter == null) filter = target.gameObject.AddComponent<MeshFilter>();
+            filter.sharedMesh = mesh;
+
+            var renderer = target.GetComponent<MeshRenderer>();
+            if (renderer == null) renderer = target.gameObject.AddComponent<MeshRenderer>();
+            var rgba = entry["rgba"];
+            var colour = rgba == null
+                ? Color.grey
+                : new Color((float)rgba[0], (float)rgba[1], (float)rgba[2],
+                            (float)rgba[3]);
+            renderer.sharedMaterial = StaticMaterial(objectName, colour);
+        }
+
+        if (changed)
+        {
+            AssetDatabase.SaveAssets();
+            Log("applied the L20 meshes and the world geometry");
+        }
+        return changed;
+    }
+
+    private static Mesh LoadOrBuildMesh(string fileName, string label, ref bool changed)
+    {
+        var assetPath = $"{MeshDir}/{Path.GetFileNameWithoutExtension(fileName)}.asset";
+        var mesh = AssetDatabase.LoadAssetAtPath<Mesh>(assetPath);
+        if (mesh != null) return mesh;
+
+        var blob = AssetDatabase.LoadAssetAtPath<TextAsset>($"{MeshDir}/{fileName}");
+        if (blob == null)
+        {
+            Log($"WARNING: missing blob {MeshDir}/{fileName}");
+            return null;
+        }
+        mesh = BuildMesh(blob, label);
+        if (mesh == null) return null;
+        AssetDatabase.CreateAsset(mesh, assetPath);
+        changed = true;
+        return mesh;
+    }
+
+    /// <summary>A URP Lit material in the geom's own colour, transparent if it is.</summary>
+    private static Material StaticMaterial(string name, Color colour)
+    {
+        var path = $"{MeshDir}/{name}_mat.mat";
+        var mat = AssetDatabase.LoadAssetAtPath<Material>(path);
+        if (mat == null)
+        {
+            mat = new Material(Shader.Find("Universal Render Pipeline/Lit"));
+            AssetDatabase.CreateAsset(mat, path);
+        }
+        mat.color = colour;
+        if (colour.a < 0.999f)
+        {
+            // The target zone is a translucent pad. URP will not honour alpha
+            // until the surface type is switched — left opaque it becomes a
+            // solid green disc the object cannot be seen resting on.
+            mat.SetFloat("_Surface", 1f);                  // 1 = Transparent
+            mat.SetFloat("_Blend", 0f);                    // alpha blend
+            mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
+            mat.SetOverrideTag("RenderType", "Transparent");
+            mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            mat.SetInt("_SrcBlend", (int)UnityEngine.Rendering.BlendMode.SrcAlpha);
+            mat.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+            mat.SetInt("_ZWrite", 0);
+        }
+        EditorUtility.SetDirty(mat);
+        return mat;
+    }
+
+    /// <summary>``magic|version|nvert|ntri|f32 verts|f32 normals|i32 tris``, LE.</summary>
+    private static Mesh BuildMesh(TextAsset blob, string label)
+    {
+        var bytes = blob.bytes;
+        if (bytes.Length < 16 || bytes[0] != 'L' || bytes[1] != '2'
+            || bytes[2] != '0' || bytes[3] != 'M')
+        {
+            Log($"WARNING: {label}: not an L20M blob");
+            return null;
+        }
+        int version = BitConverter.ToInt32(bytes, 4);
+        int nvert = BitConverter.ToInt32(bytes, 8);
+        int ntri = BitConverter.ToInt32(bytes, 12);
+        if (version != 2)
+        {
+            Log($"WARNING: {label}: blob version {version}, this build reads 2. "
+              + "Re-run sim/export_l20_meshes.py.");
+            return null;
+        }
+
+        var verts = new Vector3[nvert];
+        int o = 16;
+        for (int i = 0; i < nvert; i++, o += 12)
+        {
+            verts[i] = new Vector3(BitConverter.ToSingle(bytes, o),
+                                   BitConverter.ToSingle(bytes, o + 4),
+                                   BitConverter.ToSingle(bytes, o + 8));
+        }
+        var normals = new Vector3[nvert];
+        for (int i = 0; i < nvert; i++, o += 12)
+        {
+            normals[i] = new Vector3(BitConverter.ToSingle(bytes, o),
+                                     BitConverter.ToSingle(bytes, o + 4),
+                                     BitConverter.ToSingle(bytes, o + 8));
+        }
+        var tris = new int[ntri * 3];
+        for (int i = 0; i < tris.Length; i++, o += 4) tris[i] = BitConverter.ToInt32(bytes, o);
+
+        var mesh = new Mesh { name = label };
+        // 16-bit indices top out at 65,535 vertices. The palm is close enough
+        // to that at a tighter tolerance that a budget change should not
+        // silently truncate it into confetti.
+        if (nvert > 65535) mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+        mesh.SetVertices(verts);
+        mesh.SetTriangles(tris, 0);
+        // NOT RecalculateNormals. Unity's has no crease angle — it smooths
+        // everything, and a machined part with flat faces and hard edges then
+        // reads as melted plastic. The exporter splits vertices at creases and
+        // ships the normals; recalculating here would throw that away and undo
+        // half of what makes the hand look like a hand.
+        mesh.SetNormals(normals);
+        mesh.RecalculateBounds();
+        Log($"built mesh {label}: {nvert:N0} verts, {ntri:N0} tris");
+        return mesh;
+    }
+
     // -----------------------------------------------------------------------
     // player settings + build
     // -----------------------------------------------------------------------
@@ -520,11 +755,18 @@ public static class HtsBuild
         Log($"APK: {outPath}");
     }
 
-    /// <summary>WireScene then BuildApk, for a single headless invocation.</summary>
+    /// <summary>Everything, for a single headless invocation.</summary>
+    /// <remarks>
+    /// WireVrScene sits between the two because the downlink objects have to be
+    /// in the saved scene before the player is built — a build picks up
+    /// Scene.unity as it is on disk, so wiring after it would ship an APK that
+    /// compiles the receiver and has nothing for it to move.
+    /// </remarks>
     public static void WireAndBuild()
     {
         PurgeCloudDuplicates();
         WireScene();
+        WireVrScene();
         BuildApk();
     }
 

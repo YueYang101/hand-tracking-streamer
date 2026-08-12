@@ -1,0 +1,204 @@
+{
+  "schema_version": 2,
+  "frame": "unity_left",
+  "task": "single",
+  "statics": [
+    {
+      "name": "floor",
+      "unity_object": "StaticVisual_floor",
+      "file": "static_floor.bytes",
+      "triangles": 12,
+      "rgba": [
+        0.5,
+        0.5,
+        0.5,
+        1.0
+      ]
+    },
+    {
+      "name": "table",
+      "unity_object": "StaticVisual_table",
+      "file": "static_table.bytes",
+      "triangles": 12,
+      "rgba": [
+        0.5,
+        0.5,
+        0.5,
+        1.0
+      ]
+    },
+    {
+      "name": "place_zone",
+      "unity_object": "StaticVisual_place_zone",
+      "file": "static_place_zone.bytes",
+      "triangles": 192,
+      "rgba": [
+        0.25,
+        0.75,
+        0.3499999940395355,
+        0.44999998807907104
+      ]
+    }
+  ],
+  "note": "vertices are body-local in Unity's frame; geom offset baked in; winding already reversed for the handedness flip; normals are crease-split and ship with the geometry \u2014 do not recalculate",
+  "volume_tolerance": 0.05,
+  "crease_deg": 35.0,
+  "source_triangles": 377724,
+  "triangles": 92196,
+  "meshes": [
+    {
+      "body": "hand_base_link",
+      "unity_object": "BodyVisual_hand_base_link",
+      "file": "hand_base_link.bytes",
+      "vertices": 43755,
+      "triangles": 26565
+    },
+    {
+      "body": "thumb_metacarpals_base1",
+      "unity_object": "BodyVisual_thumb_metacarpals_base1",
+      "file": "thumb_metacarpals_base1.bytes",
+      "vertices": 6900,
+      "triangles": 4582
+    },
+    {
+      "body": "thumb_metacarpals_base2",
+      "unity_object": "BodyVisual_thumb_metacarpals_base2",
+      "file": "thumb_metacarpals_base2.bytes",
+      "vertices": 1391,
+      "triangles": 802
+    },
+    {
+      "body": "thumb_metacarpals",
+      "unity_object": "BodyVisual_thumb_metacarpals",
+      "file": "thumb_metacarpals.bytes",
+      "vertices": 2390,
+      "triangles": 1406
+    },
+    {
+      "body": "thumb_proximal",
+      "unity_object": "BodyVisual_thumb_proximal",
+      "file": "thumb_proximal.bytes",
+      "vertices": 4683,
+      "triangles": 2971
+    },
+    {
+      "body": "thumb_distal",
+      "unity_object": "BodyVisual_thumb_distal",
+      "file": "thumb_distal.bytes",
+      "vertices": 4856,
+      "triangles": 2678
+    },
+    {
+      "body": "index_metacarpals",
+      "unity_object": "BodyVisual_index_metacarpals",
+      "file": "index_metacarpals.bytes",
+      "vertices": 1001,
+      "triangles": 804
+    },
+    {
+      "body": "index_proximal",
+      "unity_object": "BodyVisual_index_proximal",
+      "file": "index_proximal.bytes",
+      "vertices": 6627,
+      "triangles": 3816
+    },
+    {
+      "body": "index_middle",
+      "unity_object": "BodyVisual_index_middle",
+      "file": "index_middle.bytes",
+      "vertices": 8872,
+      "triangles": 4800
+    },
+    {
+      "body": "index_distal",
+      "unity_object": "BodyVisual_index_distal",
+      "file": "index_distal.bytes",
+      "vertices": 6656,
+      "triangles": 3878
+    },
+    {
+      "body": "middle_metacarpals",
+      "unity_object": "BodyVisual_middle_metacarpals",
+      "file": "middle_metacarpals.bytes",
+      "vertices": 1001,
+      "triangles": 804
+    },
+    {
+      "body": "middle_proximal",
+      "unity_object": "BodyVisual_middle_proximal",
+      "file": "middle_proximal.bytes",
+      "vertices": 6627,
+      "triangles": 3816
+    },
+    {
+      "body": "middle_middle",
+      "unity_object": "BodyVisual_middle_middle",
+      "file": "middle_middle.bytes",
+      "vertices": 8872,
+      "triangles": 4800
+    },
+    {
+      "body": "middle_distal",
+      "unity_object": "BodyVisual_middle_distal",
+      "file": "middle_distal.bytes",
+      "vertices": 6656,
+      "triangles": 3878
+    },
+    {
+      "body": "ring_metacarpals",
+      "unity_object": "BodyVisual_ring_metacarpals",
+      "file": "ring_metacarpals.bytes",
+      "vertices": 1001,
+      "triangles": 804
+    },
+    {
+      "body": "ring_proximal",
+      "unity_object": "BodyVisual_ring_proximal",
+      "file": "ring_proximal.bytes",
+      "vertices": 6627,
+      "triangles": 3816
+    },
+    {
+      "body": "ring_middle",
+      "unity_object": "BodyVisual_ring_middle",
+      "file": "ring_middle.bytes",
+      "vertices": 8872,
+      "triangles": 4800
+    },
+    {
+      "body": "ring_distal",
+      "unity_object": "BodyVisual_ring_distal",
+      "file": "ring_distal.bytes",
+      "vertices": 6656,
+      "triangles": 3878
+    },
+    {
+      "body": "pinky_metacarpals",
+      "unity_object": "BodyVisual_pinky_metacarpals",
+      "file": "pinky_metacarpals.bytes",
+      "vertices": 1001,
+      "triangles": 804
+    },
+    {
+      "body": "pinky_proximal",
+      "unity_object": "BodyVisual_pinky_proximal",
+      "file": "pinky_proximal.bytes",
+      "vertices": 6627,
+      "triangles": 3816
+    },
+    {
+      "body": "pinky_middle",
+      "unity_object": "BodyVisual_pinky_middle",
+      "file": "pinky_middle.bytes",
+      "vertices": 8872,
+      "triangles": 4800
+    },
+    {
+      "body": "pinky_distal",
+      "unity_object": "BodyVisual_pinky_distal",
+      "file": "pinky_distal.bytes",
+      "vertices": 6656,
+      "triangles": 3878
+    }
+  ]
+}

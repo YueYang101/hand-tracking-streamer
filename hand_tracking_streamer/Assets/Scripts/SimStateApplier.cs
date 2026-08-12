@@ -48,10 +48,39 @@ public class SimStateApplier : MonoBehaviour
            + "its own local offset from its body frame.")]
     public TextAsset manifest;
 
+    /// <summary>The wire schema this build speaks — `SCHEMA_VERSION` in sim/vr_link.py.</summary>
+    /// <remarks>
+    /// A constant as well as a field because the field is serialized into the
+    /// scene, and a serialized value outlives the initializer that set it.
+    /// HtsBuild writes this over whatever the scene remembers.
+    /// </remarks>
+    public const int WireSchemaVersion = 2;
+
     [Tooltip("Wire schema this build speaks. A mismatch stops the link rather than "
            + "guessing at the payload: guessing puts the robot somewhere wrong, "
-           + "which is worse than showing nothing.")]
-    public int expectedSchemaVersion = 1;
+           + "which is worse than showing nothing. Overwritten on every build "
+           + "from SimStateApplier.WireSchemaVersion.")]
+    public int expectedSchemaVersion = WireSchemaVersion;
+
+    [Tooltip("Place the world in front of the operator the first time data arrives, "
+           + "if it has never been calibrated. Without this the scene sits at the "
+           + "tracking origin — which is wherever the headset last recentred, and "
+           + "quite possibly behind you.")]
+    public bool calibrateOnFirstPacket = true;
+
+    [Tooltip("When the operator takes control, move the whole simulated world so "
+           + "the robot's palm lands on theirs. For a prosthesis study this is "
+           + "the right relationship: you look down at your own hand and the "
+           + "hand you are driving is there. The table and object move with it, "
+           + "so the task itself is unchanged.")]
+    public bool alignToWristOnEngage = true;
+
+    [Tooltip("Complain when the alignment needs more than this much non-yaw "
+           + "rotation, degrees. It should need none: both hands share gravity, "
+           + "so the correction between them is a pure heading. Anything past "
+           + "the weld's compliance means the coordinate chain has broken, and "
+           + "this is the only place that would notice.")]
+    public float maxAlignTiltDeg = 5f;
 
     // --- link health, for the overlay ----------------------------------------
     public int Applied { get; private set; }
@@ -64,11 +93,110 @@ public class SimStateApplier : MonoBehaviour
     public bool SchemaMismatch { get; private set; }
 
     private SimStateReceiver _receiver;
+    private SimulationRootController _root;
     private Transform[] _byId = Array.Empty<Transform>();
     private string[] _namesById = Array.Empty<string>();
     private byte[] _buffer = new byte[8192];
     private long _prevSeq = -1;
+    private bool _engaged;
+    private bool _alignedThisRun;
+    // Said once per alignment attempt, not once per packet: the retry runs at
+    // the packet rate and an unsolvable reason would otherwise fill the log 90
+    // times a second and bury everything else in it.
+    private string _lastAlignComplaint;
     private readonly HashSet<int> _warnedMissing = new HashSet<int>();
+
+    // --- the alignment anchor, refreshed by every packet that carries one -----
+    // `_robotPalm` is root-LOCAL, like every other pose in the packet.
+    // `_wristToPalm` is the operator's own wrist -> palm transform, measured on
+    // the PC from their landmarks; composing it with a LIVE wrist pose here is
+    // what keeps the alignment from being as stale as the packet.
+    private bool _anchorValid;
+    private Pose _robotPalm;
+    private Pose _wristToPalm;
+    private HandLandmarkStreamer.HandSide _anchorHand = HandLandmarkStreamer.HandSide.Right;
+
+    /// <summary>Degrees of non-yaw rotation the last alignment had to discard.</summary>
+    public float AlignResidualDeg { get; private set; } = float.NaN;
+
+    /// <summary>Ask for the wrist alignment to happen again on the next engage.</summary>
+    /// <remarks>Reached from <c>!cmd handalign</c>.</remarks>
+    public void RequestWristAlign()
+    {
+        _alignedThisRun = false;
+        _lastAlignComplaint = null;
+        // Also do it now if control is already live, so the operator does not
+        // have to clutch and re-engage just to see the command take effect.
+        if (_engaged && AlignToOperatorPalm()) _alignedThisRun = true;
+    }
+
+    /// <summary>Move the world so the robot's palm sits on the operator's.</summary>
+    /// <remarks>
+    /// The wrist comes from the app's own hand tracking — the same
+    /// <c>IHand</c> the telemetry stream is built on, so the pose used here is
+    /// by construction the one the PC is being driven by. Reading it from a
+    /// second source would let the two disagree by however much they were
+    /// sampled apart.
+    ///
+    /// Turning that wrist into a *palm* is the PC's job, and arrives in the
+    /// anchor. This side could measure its own palm — it has the same joints —
+    /// but then "palm" would be defined twice, in two languages, and the day
+    /// they drift apart is the day the hand is 2 cm out with nothing in either
+    /// file looking wrong. One definition, in the language that has tests.
+    ///
+    /// The right hand is picked by name rather than by whichever is tracked
+    /// first: the PC drives one hand, the headset streams two, and a coin flip
+    /// between them is not an alignment.
+    ///
+    /// Returns whether it actually happened, so a failed attempt does not count
+    /// as the one alignment this run gets.
+    /// </remarks>
+    private bool AlignToOperatorPalm()
+    {
+        if (!alignToWristOnEngage || _root == null) return false;
+        if (!_anchorValid)
+        {
+            // The PC sends no anchor on a frame whose landmarks it could not
+            // use. Waiting for the next packet is right; aligning to a guess is
+            // not, and the caller retries until one arrives.
+            Complain("no alignment anchor in the stream yet");
+            return false;
+        }
+
+        foreach (var streamer in FindObjectsByType<HandLandmarkStreamer>(
+                     FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+        {
+            if (streamer.Side != _anchorHand) continue;
+            var hand = streamer.Hand;
+            if (hand == null || !hand.IsTrackedDataValid) continue;
+            if (!hand.GetRootPose(out Pose wrist)) continue;
+
+            var operatorPalm = new Pose(
+                wrist.position + wrist.rotation * _wristToPalm.position,
+                wrist.rotation * _wristToPalm.rotation);
+            AlignResidualDeg = _root.AlignPalms(operatorPalm, _robotPalm);
+            if (AlignResidualDeg > maxAlignTiltDeg)
+            {
+                Debug.LogWarning(
+                    $"[SimState] alignment wanted {AlignResidualDeg:F1}° of "
+                    + "roll/pitch, which was discarded to keep the table level. "
+                    + "Both hands share gravity, so this should be ~0 — treat it "
+                    + "as a broken coordinate chain, not as a bad calibration.");
+            }
+            _lastAlignComplaint = null;
+            return true;
+        }
+        Complain($"the operator's {_anchorHand} hand is not tracked");
+        return false;
+    }
+
+    private void Complain(string reason)
+    {
+        if (_lastAlignComplaint == reason) return;
+        _lastAlignComplaint = reason;
+        Debug.LogWarning($"[SimState] engaged, but {reason}; the world stays "
+                       + "where the seated calibration put it. Still trying.");
+    }
 
     // Reused across frames so a steady state allocates nothing beyond the JSON
     // reader's own working set.
@@ -85,6 +213,7 @@ public class SimStateApplier : MonoBehaviour
             enabled = false;
             return;
         }
+        _root = simulationRoot.GetComponent<SimulationRootController>();
         BuildIndex();
     }
 
@@ -156,7 +285,41 @@ public class SimStateApplier : MonoBehaviour
             if (!Parse(_buffer, length, out long seq, out double tSim)) return;
             TrackSequence(seq);
             SimTime = tSim;
+            // Poses are applied first, then the alignment: the anchor's palm is
+            // this packet's, so the geometry it is solved against has to be this
+            // packet's too. A frame of stale bodies here is a hand that lands a
+            // centimetre out and stays there.
             ApplyPoses();
+            // On the first packet, and only if nothing has ever placed the
+            // world. Deferred to here rather than done in Start() for a plain
+            // reason: at Start() the head pose is often still identity, and a
+            // calibration taken then puts the bench at the tracking origin
+            // facing an arbitrary direction — which looks exactly like the bug
+            // it is supposed to prevent. By the time state is arriving the
+            // operator is wearing the headset and looking somewhere real.
+            if (calibrateOnFirstPacket && _root != null && !_root.Calibrated)
+            {
+                _root.CalibrateSeated();
+            }
+            // The FIRST time the operator takes control, and only then.
+            //
+            // Re-aligning on every engage edge throws the whole scene to a new
+            // place in the room whenever the operator clutches — that was half
+            // of "the entire scene is moving" — and it defeats clutching
+            // outright, since the point of a clutch is to reposition your hand
+            // *without* moving the robot.
+            //
+            // So `_alignedThisRun` is the guard, not the edge. Level-triggered
+            // rather than edge-triggered because the attempt can legitimately
+            // fail — no anchor in this packet, the hand not tracked this instant
+            // — and on an edge those failures are permanent: the edge is gone by
+            // the next packet and nothing would ever retry. It still happens
+            // exactly once, like the seated calibration it refines, and
+            // `!cmd handalign` re-does it deliberately.
+            if (_engaged && !_alignedThisRun)
+            {
+                if (AlignToOperatorPalm()) _alignedThisRun = true;
+            }
             Applied++;
             LastError = null;
         }
@@ -209,6 +372,12 @@ public class SimStateApplier : MonoBehaviour
                     case "t_sim":
                         tSim = (double)(reader.ReadAsDouble() ?? 0.0);
                         break;
+                    case "engaged":
+                        _engaged = reader.ReadAsBoolean() ?? false;
+                        break;
+                    case "anchor":
+                        ReadAnchor(reader);
+                        break;
                     case "bodies":
                         ReadBodies(reader);
                         break;
@@ -216,6 +385,58 @@ public class SimStateApplier : MonoBehaviour
             }
         }
         return seq >= 0;
+    }
+
+    /// <summary>Read the palm-to-palm alignment anchor, or clear it.</summary>
+    /// <remarks>
+    /// <c>null</c> is a normal value and means "this frame's landmarks were not
+    /// usable" — the PC will not invent an anchor and neither will this. The
+    /// flag is therefore cleared rather than left at its last value: a stale
+    /// anchor would place the world from a hand pose that has since moved.
+    /// </remarks>
+    private void ReadAnchor(JsonTextReader reader)
+    {
+        reader.Read();                                  // StartObject, or Null
+        if (reader.TokenType != JsonToken.StartObject)
+        {
+            _anchorValid = false;
+            return;
+        }
+
+        bool gotPalm = false, gotWrist = false;
+        while (reader.Read() && reader.TokenType != JsonToken.EndObject)
+        {
+            if (reader.TokenType != JsonToken.PropertyName) continue;
+            switch ((string)reader.Value)
+            {
+                case "hand":
+                    _anchorHand = (reader.ReadAsString() ?? "right") == "left"
+                        ? HandLandmarkStreamer.HandSide.Left
+                        : HandLandmarkStreamer.HandSide.Right;
+                    break;
+                case "palm":
+                    _robotPalm = ReadPose(reader);
+                    gotPalm = true;
+                    break;
+                case "wrist_to_palm":
+                    _wristToPalm = ReadPose(reader);
+                    gotWrist = true;
+                    break;
+            }
+        }
+        _anchorValid = gotPalm && gotWrist;
+    }
+
+    /// <summary>A 7-element [x y z qx qy qz qw] array, in Unity's own frame.</summary>
+    private static Pose ReadPose(JsonTextReader reader)
+    {
+        reader.Read();                                  // StartArray
+        var position = new Vector3(ReadFloat(reader), ReadFloat(reader),
+                                   ReadFloat(reader));
+        var rotation = new Quaternion(ReadFloat(reader), ReadFloat(reader),
+                                      ReadFloat(reader), ReadFloat(reader));
+        reader.Read();                                  // EndArray
+        return new Pose(position, rotation);
     }
 
     private void ReadBodies(JsonTextReader reader)

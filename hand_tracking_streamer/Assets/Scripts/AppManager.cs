@@ -429,42 +429,57 @@ private void OnProtocolChanged(int index)
         UpdateHandVisuals(SelectedHandMode);
         isStreaming = true;
 
-        // Optional host->Quest video plane (separate from telemetry transport)
+        // Optional host->Quest video plane (separate from telemetry transport).
+        //
+        // Its failures are reported and then dropped, and that is the whole
+        // point: this plane is a convenience, the hand stream is the product.
+        // Tearing the session down when it fails cost a debugging session —
+        // a host running the teleop script serves telemetry on 8000 but has no
+        // signaling server on 8765, so every auto-start got as far as sending
+        // real frames, failed here, called HandleDisconnection, and was retried
+        // 3 s later by TryAutoStart. From the PC that looked like a headset
+        // streaming in ~1 s bursts at 2 Hz with sockets piling up, and nothing
+        // anywhere said "video". An optional feature must not be able to do
+        // that to a required one.
         if (ShowVideoStream)
         {
+            string videoError = null;
             if (string.Equals(ServerIP, "255.255.255.255", StringComparison.Ordinal))
             {
-                HandleDisconnection("Video requires a concrete host IP. Switch protocol to TCP/Wireless or enter host LAN IP.");
-                return;
+                videoError = "video needs a concrete host IP, not broadcast";
+            }
+            else
+            {
+                VideoStreamManager manager = FindFirstObjectByType<VideoStreamManager>();
+                if (manager == null)
+                {
+                    videoError = "video manager missing from scene";
+                }
+                else
+                {
+                    try
+                    {
+                        bool ok = await manager.StartVideoSession(
+                            ServerIP,
+                            8765,
+                            "720p30",
+                            false
+                        );
+                        if (!ok) videoError = "video session failed to start";
+                    }
+                    catch (Exception ex)
+                    {
+                        videoError = $"video session error: {ex.Message}";
+                    }
+                }
             }
 
-            VideoStreamManager manager = FindFirstObjectByType<VideoStreamManager>();
-            if (manager == null)
+            if (videoError != null)
             {
-                HandleDisconnection("Video manager missing from scene.");
-                return;
-            }
-
-            bool ok;
-            try
-            {
-                ok = await manager.StartVideoSession(
-                    ServerIP,
-                    8765,
-                    "720p30",
-                    false
-                );
-            }
-            catch (Exception ex)
-            {
-                ok = false;
-                Debug.LogError($"[Video] Start failed: {ex.Message}");
-            }
-
-            if (!ok)
-            {
-                HandleDisconnection("Video session failed to start.");
-                return;
+                // Say it once, on the HUD and in logcat, and keep streaming.
+                Debug.LogWarning($"[Video] {videoError}; telemetry continues.");
+                SendLog($"Video off: {videoError}.\nHand streaming is unaffected.");
+                HideVideoCanvas();
             }
         }
         else
@@ -573,6 +588,19 @@ private void OnProtocolChanged(int index)
             return;
         }
         manager.SetVideoUiVisible(isStreaming && ShowVideoStream);
+    }
+
+    /// <summary>Hide the video plane whatever the toggle says.</summary>
+    /// <remarks>
+    /// The counterpart of <see cref="ApplyVideoCanvasVisibility"/>, for the one
+    /// case that method gets wrong: a video session that failed. The toggle is
+    /// still on, so honouring it would put the failed panel back in front of the
+    /// wearer and leave it there for the rest of the session.
+    /// </remarks>
+    private void HideVideoCanvas()
+    {
+        VideoStreamManager manager = FindFirstObjectByType<VideoStreamManager>();
+        if (manager != null) manager.SetVideoUiVisible(false);
     }
 
     private System.Collections.IEnumerator QuickTCPCheck()

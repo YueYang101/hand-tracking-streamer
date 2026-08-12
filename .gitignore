@@ -66,3 +66,21 @@ coverage.xml
 *.sln
 *.unityproj
 sysinfo.txt
+
+# ---------------------------------------------------------------------------
+# Unity — added 2026-08-12, alongside the palm-alignment work.
+# ---------------------------------------------------------------------------
+# Android build scratch. Same category as Library/: Unity regenerates it, and
+# staging it sweeps in several thousand cmake/ninja files.
+/hand_tracking_streamer/.utmp/
+
+# iCloud Drive's "name 2.ext" copies. HtsBuild.PurgeCloudDuplicates deletes
+# these under Library/, where they break Gradle and IL2CPP — but iCloud makes
+# them everywhere, and the ones under Assets/ and ProjectSettings/ survive the
+# sweep and show up as untracked noise on every status. None of them are ours.
+/hand_tracking_streamer/**/* [0-9].*
+/hand_tracking_streamer/**/* [0-9][0-9].*
+
+# Written by the Unity editor on first open, per machine.
+/hand_tracking_streamer/Assets/Resources/DevAgentSettings.asset
+/hand_tracking_streamer/Assets/Resources/DevAgentSettings.asset.meta

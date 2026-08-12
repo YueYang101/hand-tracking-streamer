@@ -202,6 +202,29 @@ public class ControlChannel : MonoBehaviour
                 Reply($"hand {(parts.Length > 1 ? parts[1] : "?")}");
                 return;
 
+            // `passthrough on` = see the room (MR-looking, for bring-up).
+            // `passthrough off` = opaque VR, which is the study configuration.
+            // Live rather than build-time because a rebuild is 15 minutes and
+            // the right answer differs between bringing the rig up, running a
+            // session, and eventually running VR against MR as a condition.
+            case "passthrough":
+                ImmersiveMode.Instance?.SetImmersive(!IsOn(parts, 1));
+                Reply($"passthrough {(IsOn(parts, 1) ? "on" : "off")}");
+                return;
+
+            // Re-run the wrist alignment. It happens once per session by
+            // design — re-aligning on every engage throws the scene to a new
+            // place in the room whenever the operator clutches — so this is
+            // how you redo it when the first one landed at an awkward moment.
+            case "handalign":
+                foreach (var applier in FindObjectsByType<SimStateApplier>(
+                             FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+                {
+                    applier.RequestWristAlign();
+                }
+                Reply("handalign");
+                return;
+
             default:
                 // Unknown verbs are ignored rather than refused, so a newer
                 // recorder talking to an older APK degrades to no-op.
